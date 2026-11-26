@@ -1177,22 +1177,7 @@ pub fn evalExpression(interp: *Interp, value: Value) !Value {
     const cache_key = @as(u256, interp.callFrame().signature.cache_id) ^ try value.getHashNoRegister();
     const expr: *Expression = try interp.getExpression(value, cache_key);
 
-    return Expression.evalNode(interp, expr.parsed.nodes, expr.parsed.root_node) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Exit => error.Exit,
-        else => {
-            var alloc_writer: std.Io.Writer.Allocating = .init(heap.global_gpa);
-            defer alloc_writer.deinit();
-            expr.parsed.render(&alloc_writer.writer) catch return error.OutOfMemory;
-
-            // Give the caller some context for what failed.
-            try interp.setResultFormatted(
-                "error occured when evaluating expression {s}: {s}, parse tree: {s}",
-                .{ try value.getString(), try interp.result.getString(), alloc_writer.writer.buffered() },
-            );
-            return error.EvalError;
-        },
-    };
+    return narrowToEvalError(Expression.evalNode(interp, expr.parsed.nodes, expr.parsed.root_node));
 }
 
 test "eval expression" {

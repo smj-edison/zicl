@@ -1559,7 +1559,7 @@ fn testExprComparisonIsStrict(ta: std.mem.Allocator) !void {
     // as numbers. I don't like implicit casting, so I've made `==` strict.
     // Use `eq` for string comparison instead.
     try interp.testExpectScriptError(error.EvalError,
-        \\error occured when evaluating expression "abc" == "abc": expected float but got "abc", parse tree: (abc .equal abc)
+        \\expected float but got "abc"
     , "expr {\"abc\" == \"abc\"}");
     try interp.testExpectScriptResult("true", "expr {\"abc\" eq \"abc\"}");
     try interp.testExpectScriptResult("false", "expr {\"abc\" eq \"def\"}");
@@ -1579,18 +1579,18 @@ fn testExprComparisonIsStrict(ta: std.mem.Allocator) !void {
 
     // Ordering operators never accept booleans, not even two of them.
     try interp.testExpectScriptError(error.EvalError,
-        \\error occured when evaluating expression true < false: expected float but got "true", parse tree: (true .less_than false)
+        \\expected float but got "true"
     , "expr {true < false}");
 
     // Mixed boolean/non-boolean comparisons still fail strictly.
     try interp.testExpectScriptError(error.EvalError,
-        \\error occured when evaluating expression true == 1: expected float but got "true", parse tree: (true .equal 1)
+        \\expected float but got "true"
     , "expr {true == 1}");
     try interp.testExpectScriptError(error.EvalError,
-        \\error occured when evaluating expression 1 == true: expected float but got "true", parse tree: (1 .equal true)
+        \\expected float but got "true"
     , "expr {1 == true}");
     try interp.testExpectScriptError(error.EvalError,
-        \\error occured when evaluating expression "abc" == true: expected float but got "abc", parse tree: (abc .equal true)
+        \\expected float but got "abc"
     , "expr {\"abc\" == true}");
 
     // Still numeric when both sides genuinely are numbers.
