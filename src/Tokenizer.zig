@@ -11,14 +11,16 @@ const expectEqual = std.testing.expectEqual;
 const expectEqualSlices = std.testing.expectEqualSlices;
 
 const strutil = @import("strutil.zig");
-const ioutil = @import("ioutil.zig");
-const options = @import("options");
 
 const Tokenizer = @This();
 
 buffer: []const u8,
 index: u32,
 line_no: u32,
+/// Used to calculate column numbers.
+line_start: u32,
+/// Add this to a token when emitting.
+column_offset: u32,
 /// We need to keep track of whether we're in a quote or not across `next`
 /// invocations, because something like `set x "hello[set world]!"` emits
 /// three tokens.
@@ -31,7 +33,13 @@ comment_possible: bool,
 /// a .normal_string with the value of "*"
 can_parse_arg_expansion: bool,
 last_token_type: Token.Tag,
-error_details: ?struct { index: u32, line_no: u32 },
+error_details: ?ErrorDetails,
+
+pub const ErrorDetails = struct {
+    index: u32,
+    line_no: u32,
+    column_no: u32,
+};
 
 const ScriptError = error{
     MissingCloseBracket,
@@ -57,6 +65,8 @@ pub const Token = struct {
         start: u32,
         end: u32,
         line_no: u32,
+        /// 1-indexed.
+        column_no: u32,
     };
 
     pub const Tag = enum(u8) {
@@ -144,11 +154,14 @@ pub const boolean_mapping = .{
     .{ "0", false }, .{ "false", false }, .{ "no", false }, .{ "off", false },
 };
 
-pub fn init(buffer: []const u8, line_no: u32) Tokenizer {
+/// `line_no` and `column_no` should be 1-indexed.
+pub fn init(buffer: []const u8, line_no: u32, column_no: u32) Tokenizer {
     return .{
         .buffer = buffer,
         .index = 0,
         .line_no = line_no,
+        .line_start = 0,
+        .column_offset = column_no - 1,
         .in_quote = false,
         .comment_possible = true,
         .can_parse_arg_expansion = false,
@@ -233,14 +246,7 @@ pub fn nextScriptToken(self: *Tokenizer) Error!Token {
         }
 
         // Return EOF.
-        return .{
-            .tag = .end_of_file,
-            .loc = .{
-                .start = self.index,
-                .end = self.index,
-                .line_no = self.line_no,
-            },
-        };
+        return self.eofToken();
     }
 }
 
@@ -250,14 +256,7 @@ pub const SubstFlags = packed struct(u3) {
     escape_subst: bool = true,
 };
 pub fn nextSubstToken(self: *Tokenizer, flags: SubstFlags) !Token {
-    if (self.atEnd()) return .{
-        .tag = .end_of_file,
-        .loc = .{
-            .start = self.index,
-            .end = self.index,
-            .line_no = self.line_no,
-        },
-    };
+    if (self.atEnd()) return self.eofToken();
 
     var token = self.newToken();
     token.tag = .simple_string;
@@ -326,10 +325,7 @@ pub fn nextStringToken(self: *Tokenizer) !Token {
                     self.in_quote = true;
                     // Save where the opening quote is, so we can point to it
                     // if it's not matched.
-                    self.error_details = .{
-                        .index = self.index,
-                        .line_no = self.line_no,
-                    };
+                    self.error_details = self.currentErrorDetails();
                     self.advance(1);
                 },
                 else => {},
@@ -402,8 +398,7 @@ pub fn nextStringToken(self: *Tokenizer) !Token {
 ///  * .escaped_string, escaping was found, but no substitutions were found.
 ///  * .interpolated_string, substitutions were found, with or without escaping.
 fn nextQuotedStringToken(self: *Tokenizer) !Token {
-    const index = self.index;
-    const line_no = self.line_no;
+    const start_err = self.currentErrorDetails();
 
     // skip the opening quote
     self.advance(1);
@@ -444,22 +439,19 @@ fn nextQuotedStringToken(self: *Tokenizer) !Token {
 
     // If we made it this far, it means we reached the end of input without
     // finding a closing quote.
-    self.error_details = .{
-        .index = index,
-        .line_no = line_no,
-    };
+    self.error_details = start_err;
     return Error.MissingCloseQuote;
 }
 
 pub fn nextVariableToken(self: *Tokenizer) error{ MissingCloseBrace, MissingCloseParen, NotVariable, TrailingBackslash }!Token {
-    const start = self.mark();
+    const start = self.*;
 
     // Skip the '$'
     self.advance(1);
 
     if (self.atEnd()) {
         // rewind our location
-        self.restore(start);
+        self.* = start;
         return error.NotVariable;
     }
 
@@ -473,12 +465,13 @@ pub fn nextVariableToken(self: *Tokenizer) error{ MissingCloseBrace, MissingClos
 
     // Braced variable? (e.g. ${foo})
     if (self.current() == '{') {
-        const brace_index = self.index;
-        const brace_line_no = self.line_no;
+        const brace_err = self.currentErrorDetails();
 
         self.advance(1);
         // set new token location to inside the brace
         token.loc.start = self.index;
+        token.loc.line_no = self.line_no;
+        token.loc.column_no = self.columnNo();
 
         // search for closing brace
         var found_closing_brace = false;
@@ -490,10 +483,7 @@ pub fn nextVariableToken(self: *Tokenizer) error{ MissingCloseBrace, MissingClos
         }
 
         if (!found_closing_brace) {
-            self.error_details = .{
-                .index = brace_index,
-                .line_no = brace_line_no,
-            };
+            self.error_details = brace_err;
             return error.MissingCloseBrace;
         }
 
@@ -526,7 +516,7 @@ pub fn nextVariableToken(self: *Tokenizer) error{ MissingCloseBrace, MissingClos
     // error is returned to tell the parser to consider this '$' as just
     // a string.
     if (token.loc.start == self.index) {
-        self.restore(start);
+        self.* = start;
         return error.NotVariable;
     }
 
@@ -537,8 +527,7 @@ pub fn nextVariableToken(self: *Tokenizer) error{ MissingCloseBrace, MissingClos
 /// the parentheses.
 fn nextExpressionSugarToken(self: *Tokenizer) error{ TrailingBackslash, MissingCloseParen }!Token {
     // Save in case the paren is not matched for better error message.
-    const index = self.index;
-    const line_no = self.line_no;
+    const start_err = self.currentErrorDetails();
 
     // Skip opening '('
     self.advance(1);
@@ -577,17 +566,13 @@ fn nextExpressionSugarToken(self: *Tokenizer) error{ TrailingBackslash, MissingC
     // If we reached here, it means we reached the end of the input
     // without balancing our parens. Thus, a missing paren error
     // is needed.
-    self.error_details = .{
-        .index = index,
-        .line_no = line_no,
-    };
+    self.error_details = start_err;
     return error.MissingCloseParen;
 }
 
 pub fn nextCommandToken(self: *Tokenizer) Error!Token {
     // Save in case the bracket is not matched for better error message.
-    const index = self.index;
-    const line_no = self.line_no;
+    const start_err = self.currentErrorDetails();
 
     // Skip opening '['
     self.advance(1);
@@ -652,18 +637,14 @@ pub fn nextCommandToken(self: *Tokenizer) Error!Token {
     // If we reached here, it means we reached the end of the input
     // without balancing our brackets. Thus, a missing bracket error
     // is needed.
-    self.error_details = .{
-        .index = index,
-        .line_no = line_no,
-    };
+    self.error_details = start_err;
     return Error.MissingCloseBracket;
 }
 
 pub fn nextBracedStringToken(self: *Tokenizer) !Token {
     // Save the current line in case the braces are mismatched (so we can point
     // right to where the problem is)
-    const index = self.index;
-    const line_no = self.line_no;
+    const start_err = self.currentErrorDetails();
 
     // Skip '{'
     self.advance(1);
@@ -717,10 +698,7 @@ pub fn nextBracedStringToken(self: *Tokenizer) !Token {
 
     // If we've reached this point, it means we've reached the end of input without
     // our braces being balanced. As such, we should error.
-    self.error_details = .{
-        .index = index,
-        .line_no = line_no,
-    };
+    self.error_details = start_err;
     return Error.MissingCloseBrace;
 }
 
@@ -789,16 +767,7 @@ pub fn nextListToken(self: *Tokenizer) !Token {
     // Lists are data, not code, so there is no argument expansion.
     self.can_parse_arg_expansion = false;
 
-    if (self.atEnd()) {
-        return .{
-            .tag = .end_of_file,
-            .loc = .{
-                .start = self.index,
-                .end = self.index,
-                .line_no = self.line_no,
-            },
-        };
-    }
+    if (self.atEnd()) return self.eofToken();
 
     if (isWhitespace(self.current())) {
         return self.nextListSeparatorToken();
@@ -909,14 +878,7 @@ pub fn nextExpressionToken(self: *Tokenizer) Error!Token {
         // Keep going until we skip all the whitespace.
     }
 
-    if (self.atEnd()) return .{
-        .tag = .end_of_file,
-        .loc = .{
-            .start = self.index,
-            .end = self.index,
-            .line_no = self.line_no,
-        },
-    };
+    if (self.atEnd()) return self.eofToken();
 
     switch (self.current()) {
         '(' => return self.singleCharToken(.l_paren),
@@ -1092,9 +1054,8 @@ pub fn nextOperatorToken(self: *Tokenizer) !Token {
 pub fn nextIrrationalFloatToken(self: *Tokenizer) !Token {
     inline for (.{ "NaN", "nan", "NAN", "Inf", "inf", "INF" }) |irrational| {
         if (self.startsWith(irrational)) {
-            self.advance(3);
-
             var token = self.newToken();
+            self.advance(3);
             token.tag = .float;
             token.loc.end = self.index;
             return token;
@@ -1110,9 +1071,8 @@ pub fn nextBooleanToken(self: *Tokenizer) !Token {
         const bool_value = mapping.@"1";
 
         if (self.startsWith(str_value)) {
-            self.advance(str_value.len);
-
             var token = self.newToken();
+            self.advance(str_value.len);
             token.tag = if (bool_value) .keyword_true else .keyword_false;
             token.loc.end = self.index;
             return token;
@@ -1149,6 +1109,7 @@ pub fn nextNumberToken(self: *Tokenizer) !Token {
             self.error_details = .{
                 .index = token.loc.start,
                 .line_no = token.loc.line_no,
+                .column_no = token.loc.column_no,
             };
             return error.NotNumber;
         }
@@ -1177,6 +1138,7 @@ pub fn nextNumberToken(self: *Tokenizer) !Token {
             self.error_details = .{
                 .index = token.loc.start,
                 .line_no = token.loc.line_no,
+                .column_no = token.loc.column_no,
             };
             return error.NotNumber;
         }
@@ -1198,68 +1160,56 @@ pub fn convertTokenizerError(gpa: std.mem.Allocator, err: Tokenizer.Error) error
     };
 }
 
-/// Initializes `.start`. Caller must initialize all other fields.
-fn newToken(self: *Tokenizer) Token {
+fn columnNo(self: *const Tokenizer) u32 {
+    return self.index - self.line_start + 1 + self.column_offset;
+}
+
+fn currentErrorDetails(self: *const Tokenizer) ErrorDetails {
+    return .{
+        .index = self.index,
+        .line_no = self.line_no,
+        .column_no = self.columnNo(),
+    };
+}
+
+fn eofToken(self: *const Tokenizer) Token {
+    return .{
+        .tag = .end_of_file,
+        .loc = .{
+            .start = self.index,
+            .end = self.index,
+            .line_no = self.line_no,
+            .column_no = self.columnNo(),
+        },
+    };
+}
+
+/// Initializes `.start`, `.line_no`, and `.column_no`. Caller must initialize `.tag` and `.end`.
+fn newToken(self: *const Tokenizer) Token {
     return .{
         .tag = undefined,
         .loc = .{
             .start = self.index,
             .line_no = self.line_no,
+            .column_no = self.columnNo(),
             .end = undefined,
         },
     };
 }
 
 fn singleCharToken(self: *Tokenizer, tag: Token.Tag) Token {
-    const start = self.index;
+    var token = self.newToken();
     self.advance(1);
-    return .{
-        .tag = tag,
-        .loc = .{
-            .start = start,
-            .line_no = self.line_no,
-            .end = self.index,
-        },
-    };
+    token.tag = tag;
+    token.loc.end = self.index;
+    return token;
 }
 
 fn errorIfAtEndAfterBackslash(self: *Tokenizer) error{TrailingBackslash}!void {
     if (self.atEnd()) {
-        self.error_details = .{
-            .index = self.index,
-            .line_no = self.line_no,
-        };
+        self.error_details = self.currentErrorDetails();
         return error.TrailingBackslash;
     }
-}
-
-const Mark = struct {
-    index: u32,
-    line_no: u32,
-    in_quote: bool,
-    comment_possible: bool,
-    last_token_type: Token.Tag,
-    can_parse_arg_expansion: bool,
-};
-
-fn mark(self: *Tokenizer) Mark {
-    return .{
-        .index = self.index,
-        .line_no = self.line_no,
-        .in_quote = self.in_quote,
-        .comment_possible = self.comment_possible,
-        .last_token_type = self.last_token_type,
-        .can_parse_arg_expansion = self.can_parse_arg_expansion,
-    };
-}
-
-fn restore(self: *Tokenizer, to_restore: Mark) void {
-    self.index = to_restore.index;
-    self.line_no = to_restore.line_no;
-    self.in_quote = to_restore.in_quote;
-    self.comment_possible = to_restore.comment_possible;
-    self.last_token_type = to_restore.last_token_type;
-    self.can_parse_arg_expansion = to_restore.can_parse_arg_expansion;
 }
 
 fn current(self: *Tokenizer) u8 {
@@ -1278,6 +1228,8 @@ fn advance(self: *Tokenizer, count: usize) void {
     for (0..count) |_| {
         if (self.buffer[self.index] == '\n') {
             self.line_no += 1;
+            self.line_start = self.index + 1;
+            self.column_offset = 0;
         }
 
         self.index += 1;
@@ -1305,7 +1257,7 @@ test "parser" {
         \\set $i $x$y [foo]BAR
     ;
 
-    var parser = Tokenizer.init(script, 1);
+    var parser = Tokenizer.init(script, 1, 1);
 
     try testNextToken(&parser, .simple_string, "set");
     try testNextToken(&parser, .word_separator, " ");
@@ -1334,7 +1286,7 @@ test "parser" {
     try testNextToken(&parser, .end_of_file, "");
 
     const broken = "set x {good}bad";
-    parser = Tokenizer.init(broken, 1);
+    parser = Tokenizer.init(broken, 1, 1);
 
     try testNextToken(&parser, .simple_string, "set");
     try testNextToken(&parser, .word_separator, " ");
@@ -1343,13 +1295,13 @@ test "parser" {
     try testing.expectError(error.CharactersAfterCloseBrace, parser.nextScriptToken());
 
     const argument_expansion = "{*}$value";
-    parser = Tokenizer.init(argument_expansion, 1);
+    parser = Tokenizer.init(argument_expansion, 1, 1);
 
     try testNextToken(&parser, .argument_expansion, "*");
     try testNextToken(&parser, .variable_subst, "value");
 
     const double_asterisks = "{*}{*}";
-    parser = Tokenizer.init(double_asterisks, 1);
+    parser = Tokenizer.init(double_asterisks, 1, 1);
 
     try testNextToken(&parser, .argument_expansion, "*");
     try testNextToken(&parser, .simple_string, "*");
@@ -1357,7 +1309,7 @@ test "parser" {
 
 fn testNextToken(parser: *Tokenizer, expected_type: Token.Tag, expected_value: []const u8) !void {
     const next = parser.nextScriptToken() catch |err| {
-        ioutil.debug("Error caught when parsing: {}", .{err});
+        std.debug.print("Error caught when parsing: {}\n", .{err});
         return error.TestUnexpectedResult;
     };
 
@@ -1365,8 +1317,22 @@ fn testNextToken(parser: *Tokenizer, expected_type: Token.Tag, expected_value: [
     try expectEqualSlices(u8, expected_value, parser.buffer[next.loc.start..next.loc.end]);
 }
 
+fn testNextTokenLoc(
+    parser: *Tokenizer,
+    expected_type: Token.Tag,
+    expected_value: []const u8,
+    expected_line: u32,
+    expected_col: u32,
+) !void {
+    const next = try parser.nextScriptToken();
+    try expectEqual(expected_type, next.tag);
+    try expectEqualSlices(u8, expected_value, parser.buffer[next.loc.start..next.loc.end]);
+    try expectEqual(expected_line, next.loc.line_no);
+    try expectEqual(expected_col, next.loc.column_no);
+}
+
 test "a quote only opens a word at the start of one" {
-    var parser = Tokenizer.init("set a \\\\\" x\\\\\"y", 1);
+    var parser = Tokenizer.init("set a \\\\\" x\\\\\"y", 1, 1);
 
     try testNextToken(&parser, .simple_string, "set");
     try testNextToken(&parser, .word_separator, " ");
@@ -1378,7 +1344,7 @@ test "a quote only opens a word at the start of one" {
 }
 
 test "an escape inside a command substitution ends the word start" {
-    var parser = Tokenizer.init("[list \\\\\\\\ \\\" \\\\\\\"]", 1);
+    var parser = Tokenizer.init("[list \\\\\\\\ \\\" \\\\\\\"]", 1, 1);
     try testNextToken(&parser, .command_subst, "list \\\\\\\\ \\\" \\\\\\\"");
 }
 
@@ -1394,8 +1360,67 @@ test "quoted string parsing" {
     };
 
     for (cases) |case| {
-        var parser = Tokenizer.init(case.src, 1);
+        var parser = Tokenizer.init(case.src, 1, 1);
         const token = try parser.nextExpressionToken();
         try expectEqual(case.want, token.tag);
     }
+}
+
+test "column numbers" {
+    // Multi-line script starting at a non-1 line/column offset (e.g. a braced sub-script):
+    // line 10 col 5: "set ${a} [cmd]\n  $b"
+    //   "set"  -> line 10, col 5
+    //   " "    -> line 10, col 8
+    //   "${a}" -> inner "a" at line 10, col 11
+    //   " "    -> line 10, col 13
+    //   "[cmd]"-> inner "cmd" at line 10, col 15
+    //   "\n  " -> line 10, col 19 (command_separator consumes trailing spaces on line 11)
+    //   "$b"   -> inner "b" at line 11, col 4 (column offset resets to 0 after newline)
+    //   EOF    -> line 11, col 5
+    var parser = Tokenizer.init("set ${a} [cmd]\n  $b", 10, 5);
+    try testNextTokenLoc(&parser, .simple_string, "set", 10, 5);
+    try testNextTokenLoc(&parser, .word_separator, " ", 10, 8);
+    try testNextTokenLoc(&parser, .variable_subst, "a", 10, 11);
+    try testNextTokenLoc(&parser, .word_separator, " ", 10, 13);
+    try testNextTokenLoc(&parser, .command_subst, "cmd", 10, 15);
+    try testNextTokenLoc(&parser, .command_separator, "\n  ", 10, 19);
+    try testNextTokenLoc(&parser, .variable_subst, "b", 11, 4);
+    try testNextTokenLoc(&parser, .end_of_file, "", 11, 5);
+
+    // Expression tokens (singleCharToken, irrational float, boolean).
+    var expr = Tokenizer.init("(NaN, true)", 2, 3);
+    const lp = try expr.nextExpressionToken();
+    try expectEqual(.l_paren, lp.tag);
+    try expectEqual(@as(u32, 2), lp.loc.line_no);
+    try expectEqual(@as(u32, 3), lp.loc.column_no);
+
+    const nan = try expr.nextExpressionToken();
+    try expectEqual(.float, nan.tag);
+    try expectEqualSlices(u8, "NaN", expr.buffer[nan.loc.start..nan.loc.end]);
+    try expectEqual(@as(u32, 4), nan.loc.column_no);
+
+    const comma = try expr.nextExpressionToken();
+    try expectEqual(.comma, comma.tag);
+    try expectEqual(@as(u32, 7), comma.loc.column_no);
+
+    const kw_true = try expr.nextExpressionToken();
+    try expectEqual(.keyword_true, kw_true.tag);
+    try expectEqualSlices(u8, "true", expr.buffer[kw_true.loc.start..kw_true.loc.end]);
+    try expectEqual(@as(u32, 9), kw_true.loc.column_no);
+
+    const rp = try expr.nextExpressionToken();
+    try expectEqual(.r_paren, rp.tag);
+    try expectEqual(@as(u32, 13), rp.loc.column_no);
+
+    const eof = try expr.nextExpressionToken();
+    try expectEqual(.end_of_file, eof.tag);
+    try expectEqual(@as(u32, 14), eof.loc.column_no);
+
+    // Error details track column_no.
+    var unclosed = Tokenizer.init("abc [def", 3, 2);
+    _ = try unclosed.nextScriptToken(); // "abc"
+    _ = try unclosed.nextScriptToken(); // " "
+    try testing.expectError(error.MissingCloseBracket, unclosed.nextScriptToken());
+    try expectEqual(@as(u32, 3), unclosed.error_details.?.line_no);
+    try expectEqual(@as(u32, 6), unclosed.error_details.?.column_no);
 }
