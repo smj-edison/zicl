@@ -242,7 +242,7 @@ int main(void) {
         Zicl_Val n = Zicl_NewLong(7);
         Zicl_Val nd;
         CHECK(Zicl_Duplicate(n, &nd) == ZICL_OK);
-        CHECK(nd.raw.as.integer == 7);
+        CHECK(nd.raw.integer.value == 7);
         Zicl_DropRef(nd);  /* no-op for a primitive */
     }
 
@@ -336,9 +336,9 @@ int main(void) {
 
     /* Numbers: inline constructors, plus a shimmerable coercion. */
     {
-        CHECK(Zicl_NewLong(42).raw.as.integer == 42);
-        CHECK(Zicl_NewDouble(3.5).raw.as.float_val == 3.5);
-        CHECK(Zicl_NewBool(true).raw.as.boolean);
+        CHECK(Zicl_NewLong(42).raw.integer.value == 42);
+        CHECK(Zicl_NewDouble(3.5).raw.float_val.value == 3.5);
+        CHECK(Zicl_NewBool(true).raw.boolean.value);
         Zicl_Shim shim = Zicl_NewShim(Zicl_NewLong(7));
         long n = 0;
         CHECK(Zicl_GetLong(interp, &shim, &n) == ZICL_OK);

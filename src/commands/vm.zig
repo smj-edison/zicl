@@ -102,7 +102,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
             const result_dict = try objects.Dictionary.newWithCapacity(&.{}, 10);
             errdefer result_dict.asHead().dropReference();
             try result_dict.put(heap.InternedString.newValue("type"), heap.InternedString.newValue("source"));
-            if (eval_frame.currently_evaluating.asType(objects.Source)) |source| {
+            if (eval_frame.source_info) |source| {
                 try result_dict.put(heap.InternedString.newValue("line"), objects.Integer.new(source.line_no));
                 try result_dict.put(heap.InternedString.newValue("file"), source.file_name.orEmpty());
             } else {
@@ -149,7 +149,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
             if (args[1].current().asPtr()) |obj| {
                 try interp.setResultString(std.mem.span(obj.vtable.name));
             } else {
-                try interp.setResultString(@tagName(args[1].current().raw.tag));
+                try interp.setResultString(@tagName(args[1].current().raw.common.tag));
             }
         },
         .parse => {

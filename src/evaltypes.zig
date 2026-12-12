@@ -30,24 +30,122 @@ pub const ReturnCodeEnum = objects.EnumConstructor(heap.ReturnCode, true);
 pub const CommandFn = fn (interp: *Interp, args: []Shimmerable) Interp.Error!void;
 pub const CCommandFn = fn (interp: *Interp, argc: c_int, argv: [*]Shimmerable) callconv(.c) heap.ReturnCode;
 
-pub const ParsedScriptCommand = struct {
-    line: u32,
-    word_count: u32,
+/// Anything that's evaluated, such as a script, substitution, expr, etc.
+pub const EvaluableRep = struct {
+    source_info: objects.Source.Info,
+    /// Not atomic, as this should only be accessed from one thread.
+    ref_count: u32,
+    body: union(enum) {
+        script: ParsedScript,
+        subst: Substitution,
+        expr: Expression,
+    },
 
-    fn enumerateStruct(obj: *const Object, ctx: StructIterator, info: *const StructIterator.NodeInfo) StructIterator.Error!void {
-        const command = obj.asTypeConst(ParsedScriptCommand).?;
-        try ctx.addField(u32, info, "line", "{}", .{command.line});
-        try ctx.addField(u32, info, "word_count", "{}", .{command.word_count});
+    pub fn takeReference(rep: *EvaluableRep) *EvaluableRep {
+        rep.ref_count += 1;
+        return rep;
     }
 
-    pub const vtable: Object.VTable = .zig(@typeName(ParsedScriptCommand), .{
-        .duplicate = null,
+    pub fn dropReference(rep: *EvaluableRep) void {
+        rep.ref_count -= 1;
+        if (rep.ref_count == 0) {
+            rep.source_info.deinit();
+            heap.global_gpa.free(rep);
+        }
+    }
+};
+
+pub const Evaluable = struct {
+    /// `rep` becomes null when `makeCrossthread` is called.
+    rep: ?*EvaluableRep,
+
+    pub fn asHead(self: *Evaluable) *Object {
+        return Object.from(Evaluable, self);
+    }
+
+    /// Lifetime of the parsed script is tied to `shim`.
+    pub fn shimmerAsScript(det: *ErrorDetails, shim: *Shimmerable) !*const ParsedScript {
+        if (shim.current().asType(Evaluable)) |evaluable| if (evaluable.rep) |rep| {
+            switch (&rep.body) {
+                .script => |*script| return script,
+            }
+        };
+
+        const parsed = try ParsedScript.parse(det, shim);
+        errdefer parsed.tokens.deinit(heap.global_gpa);
+
+        // Make sure to take ownership of this before calling `prepareToShimmer`, to avoid
+        // dangling `file_name`.
+        var owned_source_info: objects.Source.Info = if (getSourceInfo(shim.current())) |info| info.duplicate() else .{
+            .file_name = .none,
+            .line_no = 1,
+            .file_no = 1,
+        };
+        errdefer owned_source_info.deinit();
+
+        const rep = try heap.global_gpa.create(EvaluableRep);
+        errdefer heap.global_gpa.destroy(rep);
+        rep.* = .{
+            .source_info = owned_source_info,
+            .ref_count = 1,
+            .body = .{ .script = parsed },
+        };
+
+        const as_evaluable = try shim.prepareToShimmer(Evaluable);
+        as_evaluable.rep = rep;
+
+        return &rep.body.script;
+    }
+
+    fn duplicate(src: *const Object) !*Object {
+        const as_evaluable = src.asTypeConst(Evaluable).?;
+        const new_obj = try Object.newObjectUninitialized(Evaluable);
+        errdefer new_obj.head.freeBacking();
+        try src.duplicateHeadOnto(new_obj.head);
+        errdefer new_obj.head.invalidateString();
+
+        new_obj.body = .{
+            .rep = if (as_evaluable.rep) |rep| rep.takeReference() else null,
+        };
+
+        return new_obj.head;
+    }
+
+    fn freeInternalRep(obj: *Object) void {
+        const as_evaluable = obj.asType(Evaluable).?;
+        if (as_evaluable.rep) |rep| rep.dropReference();
+        as_evaluable.rep = null;
+    }
+
+    fn makeCrossthread(obj: *Object) void {
+        // All evaluable representations are not safe to cross threads,
+        // so we clear the representation, and it will have to be reparsed
+        // the next time it's used.
+        const as_evaluable = obj.asType(Evaluable).?;
+        if (as_evaluable.rep) |rep| rep.dropReference();
+        as_evaluable.rep = null;
+    }
+
+    fn enumerateStruct(obj: *const Object, ctx: StructIterator, info: *const StructIterator.NodeInfo) StructIterator.Error!void {
+        const as_evaluable = obj.asTypeConst(Evaluable).?;
+        const helper: IterHelper = .{ .ctx = ctx, .info = info };
+        try helper.followOptional(EvaluableRep, "rep", as_evaluable.rep);
+    }
+
+    pub const vtable: Object.VTable = .zig(@typeName(Evaluable), .{
+        .duplicate = duplicate,
+        .free_internal_rep = freeInternalRep,
         .update_string = null,
-        .free_internal_rep = null,
-        .make_crossthread = null,
+        .make_crossthread = makeCrossthread,
         .enumerate_struct = enumerateStruct,
     });
 };
+
+/// Parsed tokens that will be interpolated during execution.
+const ParsedTokens = std.MultiArrayList(struct {
+    tag: Tokenizer.Token.Tag,
+    value: Value,
+});
 
 /// This is the script object internal representation. It is an array
 /// of Tokenizer.Tokens alongside a heap-stored list for all tokens' values.
@@ -118,42 +216,35 @@ pub const ParsedScriptCommand = struct {
 ///
 /// Will (re)create the internal representation of the $string object
 /// two times.
-pub const Script = struct {
-    /// Tokens array.
-    tags: []Tokenizer.Token.Tag,
-    /// The associated values for their corresponding tokens.
-    values: []Value,
+pub const ParsedScript = struct {
+    tokens: ParsedTokens,
 
-    pub fn asHead(self: *Script) *Object {
-        return Object.from(Script, self);
-    }
+    pub fn parse(det: ?*ErrorDetails, shim: *Shimmerable) !ParsedScript {
+        if (shim.current().asType(ParsedScript)) |script| return script;
 
-    pub fn parse(det: ?*ErrorDetails, value: Value) !*Script {
-        const file_name: OptionalValue = if (value.asType(objects.Source)) |src| src.file_name else .none;
-        const line_no = if (value.asType(objects.Source)) |src| src.line_no else 1;
+        const file_name: OptionalValue = if (getSourceInfo(shim.current())) |src| src.file_name else .none;
+        const line_no = if (getSourceInfo(shim.current())) |src| src.line_no else 1;
+        const column_no = if (getSourceInfo(shim.current())) |src| src.column_no_no else 1;
 
         // Parse all the tokens of the script, handling any errors that come up.
 
-        const bytes = try value.getString();
-        // Because scripts are deduplicated, there may be scripts from multiple different
-        // locations in the Tcl code. This means we can't use an absolute line number for the
-        // script, but instead all line numbers are relative (hence why we start at 0 here).
-        var parser = Tokenizer.init(bytes, 0);
+        const bytes = try shim.getString();
+        var parser = Tokenizer.init(bytes, line_no);
 
-        // Set up tokens list (to be added to).
         var tokens = try std.ArrayList(Tokenizer.Token).initCapacity(heap.global_gpa, bytes.len / 8);
         defer tokens.deinit(heap.global_gpa);
 
         // Used to ignore the first token if it's .command_separator (effectively
         // trimming any starting whitespace)
-        var is_trimming_start = true;
+        var currently_trimming_start = true;
         // Add all tokens to the list, handling any errors that may come up.
         while (true) {
             const next_token = parser.nextScriptToken();
             if (next_token) |token| {
                 switch (token.tag) {
                     .command_separator, .word_separator => {
-                        if (!is_trimming_start) try tokens.append(heap.global_gpa, token);
+                        if (!currently_trimming_start) try tokens.append(heap.global_gpa, token);
+                        continue;
                     },
                     .end_of_file => {
                         // Be sure to trim the ending spacing.
@@ -167,10 +258,7 @@ pub const Script = struct {
                         try tokens.append(heap.global_gpa, token);
                         break;
                     },
-                    else => {
-                        is_trimming_start = false;
-                        try tokens.append(heap.global_gpa, token);
-                    },
+                    else => try tokens.append(heap.global_gpa, token),
                 }
             } else |err| {
                 if (det) |details| {
@@ -182,7 +270,7 @@ pub const Script = struct {
                 return err;
             }
 
-            is_trimming_start = false;
+            currently_trimming_start = false;
         }
 
         if (options.token_debugging) {
@@ -196,17 +284,16 @@ pub const Script = struct {
             }
         }
 
-        // Initialize the Heap-stored list that will contain the corrisponding value for each token.
-        var new_token_values: std.ArrayList(Value) = .empty;
-        errdefer new_token_values.deinit(heap.global_gpa);
-        errdefer for (new_token_values.items) |val| val.dropReference();
-
-        var new_token_tags: std.ArrayList(Tokenizer.Token.Tag) = .empty;
-        errdefer new_token_tags.deinit(heap.global_gpa);
+        // Each token has a corresponding value, stored in this list.
+        var parsed_tokens: ParsedTokens = .empty;
+        errdefer {
+            for (parsed_tokens.items(.value)) |val| val.dropReference();
+            parsed_tokens.deinit(heap.global_gpa);
+        }
 
         // The current script line's token index.
         var script_command_idx: u32 = 0;
-        // The number of arguments for this command.
+        // The number of arguments found for this command.
         var command_arg_count: u32 = 0;
         var i: usize = 0;
         while (i < tokens.items.len) {
@@ -225,14 +312,15 @@ pub const Script = struct {
                 }
             }
 
-            // We'll only reach here if the current token is .command_separator or .end_of_file, because
-            // word_token_count counts all tokens except those (well, and it doesn't count .word_separator,
-            // but that's ruled out at the beginning when we skipped leading separators).
+            // We'll only reach here if the current token is .command_separator
+            // or .end_of_file, because word_token_count counts all tokens
+            // except those (well, and it doesn't count .word_separator, but
+            // that's ruled out at the beginning when we skipped leading
+            // separators).
             if (arg_token_count == 0) {
                 if (tokens.items[i].tag == .end_of_file) {
                     if (command_arg_count > 0) {
-                        const script_command = new_token_values.items[script_command_idx].asType(ParsedScriptCommand).?;
-                        script_command.word_count = command_arg_count;
+                        parsed_tokens.items(.value)[script_command_idx].raw.script_command.word_count = command_arg_count;
                     }
                     break; // Don't append a .script_command for EOF
                 }
@@ -240,8 +328,7 @@ pub const Script = struct {
                 i += 1; // Skip command separator.
 
                 if (command_arg_count > 0) {
-                    const script_command = new_token_values.items[script_command_idx].asType(ParsedScriptCommand).?;
-                    script_command.word_count = command_arg_count;
+                    parsed_tokens.items(.value)[script_command_idx].raw.script_command.word_count = command_arg_count;
                     command_arg_count = 0;
                 }
 
@@ -250,31 +337,28 @@ pub const Script = struct {
 
             // First word of a new command.
             if (command_arg_count == 0) {
-                try new_token_tags.append(heap.global_gpa, .start_of_command);
-                const parsed_script_cmd = try Object.newObject(ParsedScriptCommand);
-                errdefer parsed_script_cmd.head.dropReference();
-                parsed_script_cmd.body.* = .{
-                    .line = tokens.items[i].loc.line_no,
-                    .word_count = 0,
-                };
-                try new_token_values.append(heap.global_gpa, parsed_script_cmd.head.asValue());
-                script_command_idx = @intCast(new_token_values.items.len - 1);
+                try parsed_tokens.append(
+                    heap.global_gpa,
+                    .{ .tag = .start_of_command, .value = .{ .raw = .{ .script_command = .{
+                        .line = tokens.items[i].loc.line_no,
+                        .column = 0,
+                        .word_count = 0,
+                    } } } },
+                );
+                script_command_idx = @intCast(parsed_tokens.len - 1);
             }
 
             // Append the start of the word (only if necessary).
             if (found_expansion or arg_token_count > 1) {
-                if (found_expansion) {
-                    try new_token_tags.append(heap.global_gpa, .argument_expansion);
-                } else {
-                    try new_token_tags.append(heap.global_gpa, .start_of_word);
-                }
-
-                try new_token_values.append(heap.global_gpa, Value.newInt(
-                    // The argument_expansion token itself is not stored in the values
-                    // list (it's skipped in the loop below), so subtract 1 from the
-                    // count to reflect the actual number of tokens that follow.
-                    @intCast(if (found_expansion) arg_token_count - 1 else arg_token_count),
-                ));
+                try tokens.append(heap.global_gpa, .{
+                    .tag = if (found_expansion) .argument_expansion else .start_of_word,
+                    .value = Value.newInt(
+                        // The argument_expansion token itself is not stored in the values
+                        // list (it's skipped in the loop below), so subtract 1 from the
+                        // count to reflect the actual number of tokens that follow.
+                        @intCast(if (found_expansion) arg_token_count - 1 else arg_token_count),
+                    ),
+                });
             }
 
             command_arg_count += 1;
@@ -292,8 +376,10 @@ pub const Script = struct {
                             token.loc.line_no + line_no,
                         );
                         errdefer source.asHead().dropReference();
-                        try new_token_tags.append(heap.global_gpa, .simple_string);
-                        try new_token_values.append(heap.global_gpa, source.asHead().asValue());
+                        try tokens.append(heap.global_gpa, .{
+                            .tag = .simple_string,
+                            .value = source.asHead().asValue(),
+                        });
                     },
                     else => {
                         const source = try objects.Source.new(
@@ -302,8 +388,10 @@ pub const Script = struct {
                             token.loc.line_no + line_no,
                         );
                         errdefer source.asHead().dropReference();
-                        try new_token_tags.append(heap.global_gpa, token.tag);
-                        try new_token_values.append(heap.global_gpa, source.asHead().asValue());
+                        try tokens.append(heap.global_gpa, .{
+                            .tag = token.tag,
+                            .value = source.asHead().asValue(),
+                        });
                     },
                 }
             }
@@ -313,42 +401,39 @@ pub const Script = struct {
         }
 
         if (command_arg_count > 0) {
-            const script_command = new_token_values.items[script_command_idx].asType(ParsedScriptCommand).?;
-            script_command.word_count = command_arg_count;
+            parsed_tokens.items(.value)[script_command_idx].raw.script_command.word_count = command_arg_count;
         }
 
-        const script_obj = try Object.newObject(Script);
-        errdefer script_obj.head.freeBacking();
-
-        const tags_slice = try new_token_tags.toOwnedSlice(heap.global_gpa);
-        errdefer heap.global_gpa.free(tags_slice);
-        const values_slice = try new_token_values.toOwnedSlice(heap.global_gpa);
-
-        script_obj.body.* = .{
-            .tags = tags_slice,
-            .values = values_slice,
+        const script = try shim.prepareToShimmer(ParsedScript);
+        script.* = .{
+            .tokens = parsed_tokens,
+            .source_info = .{
+                .file_name = file_name.takeReference(),
+                .line_no = line_no,
+                .column_no = column_no,
+            },
         };
 
         if (options.token_debugging) {
             ioutil.debug("Dumping tokens\n", .{});
-            script_obj.body.printTokens();
+            script.body.printTokens();
         }
 
-        return script_obj.body;
+        return script;
     }
 
-    pub fn printTokens(script: *const Script) void {
+    pub fn printTokens(script: *const ParsedScript) void {
         const formatting = "[{: >3}@{: >3}]  .{s: <20}  ";
 
         var line: u64 = 0;
-        for (script.tags.items, script.values, 0..) |token, value, i| {
+        for (script.tokens.items(.tag), script.tokens.items(.value), 0..) |token, value, i| {
             switch (token) {
                 .start_of_command => {
-                    const command_details = value.asType(ParsedScriptCommand).?;
-                    line = command_details.line;
+                    const command_details = value.asScriptCommand().?;
+                    line = command_details.line_no;
                     ioutil.debug(
-                        formatting ++ "line: {}, word count: {}\n",
-                        .{ i, line, @tagName(token), command_details.line, command_details.word_count },
+                        formatting ++ "line: {}, column: {}, word count: {}\n",
+                        .{ i, line, command_details.column_no, @tagName(token), command_details.line, command_details.word_count },
                     );
                 },
                 .start_of_word => ioutil.debug(formatting ++ "{}\n", .{ i, line, @tagName(token), value.body.integer }),
@@ -360,55 +445,27 @@ pub const Script = struct {
         }
     }
 
-    fn freeInternalRep(src: *Object) void {
-        const as_script = src.asType(Script).?;
-        heap.global_gpa.free(as_script.tags);
-        for (as_script.values) |value| value.dropReference();
-        heap.global_gpa.free(as_script.values);
+    pub fn deinit(script: *ParsedScript) void {
+        script.tokens.deinit(heap.global_gpa);
     }
-
-    fn enumerateStruct(obj: *const Object, ctx: StructIterator, info: *const StructIterator.NodeInfo) StructIterator.Error!void {
-        const as_script = obj.asTypeConst(Script).?;
-
-        const helper: IterHelper = .{ .ctx = ctx, .info = info };
-        try helper.followValueSlice("values", as_script.values);
-        try helper.followFieldSlice(Tokenizer.Token.Tag, "tags", "{}", as_script.tags);
-    }
-
-    pub const vtable: Object.VTable = .zig(@typeName(@This()), .{
-        .duplicate = null,
-        .free_internal_rep = freeInternalRep,
-        .update_string = null,
-        .make_crossthread = null,
-        .enumerate_struct = enumerateStruct,
-    });
 };
 
 pub const Substitution = struct {
-    /// Tokens array.
-    tags: []Tokenizer.Token.Tag,
-    /// The associated values for their corresponding tokens.
-    values: []Value,
+    tokens: ParsedTokens,
     flags: Tokenizer.SubstFlags,
 
-    pub fn asHead(self: *Substitution) *Object {
-        return Object.from(Substitution, self);
-    }
+    pub fn parse(det: ?*ErrorDetails, shim: *Shimmerable, flags: Tokenizer.SubstFlags) !*const Substitution {
+        if (shim.current().asType(Substitution)) |subst| if (subst.flags == flags) return subst;
 
-    pub fn parse(det: ?*ErrorDetails, value: Value, flags: Tokenizer.SubstFlags) !*Substitution {
-        const file_name: OptionalValue = if (value.asType(objects.Source)) |src| src.file_name else .none;
-        const line_no = if (value.asType(objects.Source)) |src| src.line_no else 1;
+        const file_name: OptionalValue = if (getSourceInfo(shim.current())) |src| src.file_name else .none;
+        const line_no = if (getSourceInfo(shim.current())) |src| src.line_no else 1;
+        const column_no = if (getSourceInfo(shim.current())) |src| src.column_no else 1;
 
         // Parse all the tokens of the substitution, handling any errors that come up.
 
-        const bytes = try value.getString();
-        // Because substitutions are deduplicated, there may be substitutions
-        // from multiple different locations in the Tcl code. This means we
-        // can't use an absolute line number for the script, but instead all
-        // line numbers are relative (hence why we start at 0 here).
-        var parser = Tokenizer.init(bytes, 0);
+        const bytes = try shim.getString();
+        var parser = Tokenizer.init(bytes, line_no);
 
-        // Set up tokens list (to be added to).
         var tokens = try std.ArrayList(Tokenizer.Token).initCapacity(heap.global_gpa, bytes.len / 8);
         defer tokens.deinit(heap.global_gpa);
 
@@ -437,13 +494,12 @@ pub const Substitution = struct {
             }
         }
 
-        // This list will contain the corrisponding value for each token.
-        var new_token_values: std.ArrayList(Value) = .empty;
-        errdefer new_token_values.deinit(heap.global_gpa);
-        errdefer for (new_token_values.items) |val| val.dropReference();
-
-        var new_token_tags: std.ArrayList(Tokenizer.Token.Tag) = .empty;
-        errdefer new_token_tags.deinit(heap.global_gpa);
+        // Each token has a corresponding value, stored in this list.
+        var parsed_tokens: ParsedTokens = .empty;
+        errdefer {
+            for (parsed_tokens.items(.value)) |val| val.dropReference();
+            parsed_tokens.deinit(heap.global_gpa);
+        }
 
         for (0..tokens.items.len) |token_idx| {
             const token = tokens.items[token_idx];
@@ -456,8 +512,10 @@ pub const Substitution = struct {
                         token.loc.line_no + line_no,
                     );
                     errdefer source.asHead().dropReference();
-                    try new_token_tags.append(heap.global_gpa, .simple_string); // Switch it to .simple_string.
-                    try new_token_values.append(heap.global_gpa, source.asHead().asValue());
+                    try tokens.append(heap.global_gpa, .{
+                        .tag = .simple_string,
+                        .value = source.asHead().asValue(),
+                    });
                 },
                 else => {
                     const source = try objects.Source.new(
@@ -466,69 +524,40 @@ pub const Substitution = struct {
                         token.loc.line_no + line_no,
                     );
                     errdefer source.asHead().dropReference();
-                    try new_token_tags.append(heap.global_gpa, token.tag);
-                    try new_token_values.append(heap.global_gpa, source.asHead().asValue());
+                    try tokens.append(heap.global_gpa, .{
+                        .tag = token.tag,
+                        .value = source.asHead().asValue(),
+                    });
                 },
             }
         }
 
-        const subst_obj = try Object.newObject(Substitution);
-        errdefer subst_obj.head.freeBacking();
-
-        const tags_slice = try new_token_tags.toOwnedSlice(heap.global_gpa);
-        errdefer heap.global_gpa.free(tags_slice);
-        const values_slice = try new_token_values.toOwnedSlice(heap.global_gpa);
-
-        subst_obj.body.* = .{
-            .tags = tags_slice,
-            .values = values_slice,
-            .flags = flags,
+        const as_subst = shim.prepareToShimmer(Substitution);
+        as_subst.* = .{
+            .tokens = parsed_tokens,
+            .source_info = .{
+                .file_name = file_name.takeReference(),
+                .line_no = line_no,
+                .column_no = column_no,
+            },
         };
 
-        return subst_obj.body;
+        return as_subst;
     }
-
-    fn freeInternalRep(obj: *Object) void {
-        const as_subst = obj.asType(Substitution).?;
-        heap.global_gpa.free(as_subst.tags);
-        for (as_subst.values) |value| value.dropReference();
-        heap.global_gpa.free(as_subst.values);
-    }
-
-    fn enumerateStruct(obj: *const Object, ctx: StructIterator, info: *const StructIterator.NodeInfo) StructIterator.Error!void {
-        const as_subst = obj.asTypeConst(Substitution).?;
-
-        const helper: IterHelper = .{ .ctx = ctx, .info = info };
-        try helper.followValueSlice("values", as_subst.values);
-        try helper.followFieldSlice(Tokenizer.Token.Tag, "tags", "{}", as_subst.tags);
-    }
-
-    pub const vtable: Object.VTable = .zig(@typeName(@This()), .{
-        .duplicate = null,
-        .free_internal_rep = freeInternalRep,
-        .update_string = null,
-        .make_crossthread = null,
-        .enumerate_struct = enumerateStruct,
-    });
 };
 
 pub const Expression = struct {
     parsed: expr_parse.Parsed,
 
-    pub fn asHead(self: *Expression) *Object {
-        return Object.from(Expression, self);
-    }
+    pub fn parse(det: ?*ErrorDetails, shim: *Shimmerable) !*const Expression {
+        if (shim.current().asType(Expression)) |expr| return expr;
 
-    pub fn parse(det: ?*ErrorDetails, value: Value) !*Expression {
-        const file_name: OptionalValue = if (value.asType(objects.Source)) |val| val.file_name.takeReference() else .none;
-        const line_no: u32 = if (value.asType(objects.Source)) |val| val.line_no else 1;
-
-        // The expression object we'll store the result in.
-        const expr_obj = try Object.newObject(Expression);
-        errdefer expr_obj.head.freeBacking();
+        const file_name: OptionalValue = if (getSourceInfo(shim.current())) |src| src.file_name else .none;
+        const line_no = if (getSourceInfo(shim.current())) |src| src.line_no else 1;
+        const column_no = if (getSourceInfo(shim.current())) |src| src.column_no_no else 1;
 
         // Parse all the tokens of the expr, handling any errors that come up.
-        const bytes = try value.getString();
+        const bytes = try shim.getString();
         var tokenizer = Tokenizer.init(bytes, line_no);
         var tokens = std.MultiArrayList(Tokenizer.Token).empty;
         defer tokens.deinit(heap.global_gpa);
@@ -576,8 +605,17 @@ pub const Expression = struct {
             },
         };
 
-        expr_obj.body.* = .{ .parsed = parsed };
-        return expr_obj.body;
+        const as_expr = shim.prepareToShimmer(Expression);
+        as_expr.* = .{
+            .parsed = parsed,
+            .source_info = .{
+                .file_name = file_name.takeReference(),
+                .line_no = line_no,
+                .column_no = column_no,
+            },
+        };
+
+        return as_expr;
     }
 
     fn evalBinaryOperatorInteger(interp: *Interp, oper: expr_parse.Node.Tag, lhs: i64, rhs: i64) !i64 {
@@ -880,8 +918,7 @@ pub const Expression = struct {
             .value => return node.data.value.takeReference(),
             .interpolated_string => return interp.evalSubstitution(node.data.value, .{}),
             .command_subst => {
-                const nested_cache_key = @as(u256, interp.callFrame().signature.cache_id) ^ try node.data.value.getHashNoRegister();
-                try interp.evalValueInner(interp.callFrameIdx(), node.data.value, nested_cache_key);
+                try interp.evalValueInFrame(interp.callFrameIdx(), node.data.value, null);
                 return interp.result.takeReference();
             },
             .variable_subst => {
@@ -1099,24 +1136,6 @@ pub const Expression = struct {
             .none => unreachable,
         }
     }
-
-    fn freeInternalRep(obj: *Object) void {
-        const as_expr = obj.asType(Expression).?;
-        as_expr.parsed.deinit(heap.global_gpa);
-    }
-
-    fn enumerateStruct(obj: *const Object, ctx: StructIterator, info: *const StructIterator.NodeInfo) StructIterator.Error!void {
-        const as_expr = obj.asTypeConst(Expression).?;
-        try ctx.followNode(expr_parse.Parsed, info, "parsed", &as_expr.parsed);
-    }
-
-    pub const vtable: Object.VTable = .zig(@typeName(@This()), .{
-        .duplicate = null,
-        .free_internal_rep = freeInternalRep,
-        .update_string = null,
-        .make_crossthread = null,
-        .enumerate_struct = enumerateStruct,
-    });
 };
 
 pub const Closure = struct {
@@ -1148,8 +1167,6 @@ pub const Closure = struct {
         has_args_parameter: bool,
         /// Whether this is a method. If so, `self` is injected as the first variable at call time.
         is_method: bool,
-        /// Unique identifier for cache keying.
-        cache_id: u64,
 
         pub fn duplicate(content: *const Content) Content {
             assert(content.arg_names.asHead().metadata.cross_thread);
@@ -1173,7 +1190,6 @@ pub const Closure = struct {
                 .scope = content.scope,
                 .has_args_parameter = content.has_args_parameter,
                 .is_method = content.is_method,
-                .cache_id = content.cache_id,
             };
         }
 
@@ -1198,7 +1214,7 @@ pub const Closure = struct {
             try helper.followOptional(Object, "scope", if (closure.scope) |val| val.asHead() else null);
             try helper.addField(bool, "has_args_parameter", "{}", .{closure.has_args_parameter});
             try helper.addField(bool, "is_method", "{}", .{closure.is_method});
-            try helper.addField(u64, "cache_id", "{}", .{closure.cache_id});
+            try helper.addField(u64, "closure_id", "{}", .{@backingInt(closure.closure_id)});
         }
 
         pub fn getUsage(closure: *Content, gpa: std.mem.Allocator, command_name: []const u8) ![]const u8 {
@@ -1227,67 +1243,68 @@ pub const Closure = struct {
         }
     };
 
-    pub var closure_cache_id: std.atomic.Value(u64) = .init(0);
-    pub fn parse(det: ?*ErrorDetails, bytes: []const u8) !*Closure {
-        const is_method, const prefix_len = blk: {
-            if (bytes.len > 3 and std.mem.eql(u8, bytes[0..3], "fn "))
-                break :blk .{ false, @as(usize, 3) };
-            if (bytes.len > 7 and std.mem.eql(u8, bytes[0..7], "method "))
-                break :blk .{ true, @as(usize, 7) };
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("not a valid function: \"{s}\"", .{bytes}),
-            };
-            return error.BadClosure;
+    fn notValidFunction(det: ?*ErrorDetails, bytes: []const u8) error{ OutOfMemory, BadClosure } {
+        if (det) |details| details.* = .{
+            .message = try allocPrintZ("not a valid function: \"{s}\"", .{bytes}),
         };
+        return error.BadClosure;
+    }
 
-        var closure_value: Shimmerable = .{ .original = try objects.String.newValue(bytes[prefix_len..]) };
-        defer closure_value.deinit();
-
-        const as_dict = objects.Dictionary.shimmerFrom(null, &closure_value) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
+    pub fn shimmerFrom(det: ?*ErrorDetails, shim: *Shimmerable, can_be_method: bool) !*const Closure {
+        if (shim.current().asType(Closure)) |closure| {
+            if (!can_be_method and closure.content.is_method) {
                 if (det) |details| details.* = .{
-                    .message = try allocPrintZ("not a valid function: \"{s}\"", .{bytes}),
-                };
-                return error.BadClosure;
-            },
-        };
-
-        const maybe_name = try as_dict.getNoFollow(interned_name);
-        const maybe_impl = try as_dict.getNoFollow(interned_impl);
-        const maybe_scope = try as_dict.getNoFollow(interned_scope);
-
-        const args, const body = blk: {
-            if (maybe_impl) |impl| {
-                var impl_wb: Shimmerable = .{ .original = impl };
-                defer impl_wb.discardChanges();
-                const as_list = objects.List.shimmerFrom(null, &impl_wb) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        if (det) |details| details.* = .{
-                            .message = try allocPrintZ("not a valid function implementation: \"{s}\"", .{bytes}),
-                        };
-                        return error.BadClosure;
-                    },
-                };
-
-                if (as_list.items.len != 2) {
-                    if (det) |details| details.* = .{
-                        .message = try allocPrintZ("not a valid function implementation: \"{s}\"", .{bytes}),
-                    };
-                    return error.BadClosure;
-                }
-
-                break :blk .{
-                    as_list.items[0].takeReference(),
-                    as_list.items[1].takeReference(),
-                };
-            } else {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("function missing implementation: \"{s}\"", .{bytes}),
+                    .message = heap.global_gpa.dupeSentinel(u8, "method cannot be invoked as function", 0),
                 };
                 return error.BadClosure;
             }
+            return closure;
+        }
+
+        const as_list = objects.List.shimmerFrom(null, shim) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return notValidFunction(det, try shim.getString()),
+        };
+
+        if (as_list.items.len < 3) return notValidFunction(det, try shim.getString());
+
+        var is_method = false;
+        if (try as_list.items[0].equalsString("method")) {
+            is_method = true;
+        } else if (!try as_list.items[0].equalsString("fn")) {
+            return notValidFunction(det, try shim.getString());
+        }
+
+        if (!can_be_method and is_method) {
+            if (det) |details| details.* = .{
+                .message = heap.global_gpa.dupeSentinel(u8, "method cannot be invoked as function", 0),
+            };
+            return error.BadClosure;
+        }
+
+        var values = try objects.Dictionary.new(as_list.items[1..]);
+        defer values.asHead().dropReference();
+
+        const maybe_name = try values.getNoFollow(interned_name);
+        const maybe_impl = try values.getNoFollow(interned_impl);
+        const maybe_scope = try values.getNoFollow(interned_scope);
+
+        const args, const body = blk: {
+            if (maybe_impl) |impl| {
+                var impl_shim: Shimmerable = .{ .original = impl };
+                defer impl_shim.discardChanges();
+                const impl_as_list = objects.List.shimmerFrom(null, &impl_shim) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return notValidFunction(det, try shim.getString()),
+                };
+
+                if (impl_as_list.items.len != 2) return notValidFunction(det, try shim.getString());
+
+                break :blk .{
+                    impl_as_list.items[0].takeReference(),
+                    impl_as_list.items[1].takeReference(),
+                };
+            } else return notValidFunction(det, try shim.getString());
         };
         defer args.dropReference();
         errdefer body.dropReference();
@@ -1296,12 +1313,7 @@ pub const Closure = struct {
         defer args_shim.discardChanges();
         const args_as_list = objects.List.shimmerFrom(null, &args_shim) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("function args is not a valid list: \"{s}\"", .{try args.getString()}),
-                };
-                return error.BadClosure;
-            },
+            else => return notValidFunction(det, try shim.getString()),
         };
 
         // Scope must always be a dictionary.
@@ -1309,7 +1321,6 @@ pub const Closure = struct {
         if (maybe_scope) |scope_hash_ref| {
             var scope_hash_ref_shim: Shimmerable = .{ .original = scope_hash_ref };
             defer scope_hash_ref_shim.discardChanges();
-            // We know we're the only ones who own it, so const cast won't violate any assumptions.
             const hash_ref = try objects.HashReference.shimmerFrom(det, &scope_hash_ref_shim);
 
             var scope_shim: Shimmerable = .{ .original = hash_ref.ref.asValue() };
@@ -1347,7 +1358,6 @@ pub const Closure = struct {
             .scope = scope,
             .has_args_parameter = parsed_args.has_args_parameter,
             .is_method = is_method,
-            .cache_id = closure_cache_id.fetchAdd(1, .monotonic),
         };
         closure_obj.body.content = closure_content;
 
@@ -1563,6 +1573,16 @@ pub const Closure = struct {
         .enumerate_struct = enumerateStruct,
     });
 };
+
+/// Gets source info from all eval types. Borrowed from `val` if present.
+pub fn getSourceInfo(val: Value) ?*const objects.Source.Info {
+    if (val.asType(objects.Source)) |source| return source.info;
+    if (val.asType(ParsedScript)) |script| return script.source_info;
+    if (val.asType(Substitution)) |subst| return subst.source_info;
+    if (val.asType(Expression)) |expr| return expr.source_info;
+    if (val.asType(Closure)) |closure| return getSourceInfo(closure.content.body);
+    return null;
+}
 
 pub const CachedNativeCommand = struct {
     command: *const NativeCommand,

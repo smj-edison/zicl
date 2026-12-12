@@ -419,34 +419,55 @@ test "object test string" {
 }
 
 pub const Source = extern struct {
-    file_name: OptionalValue,
-    line_no: u32,
+    pub const Info = struct {
+        file_name: OptionalValue,
+        line_no: u32,
+        column_no: u32,
+
+        /// Borrows `file_name`.
+        pub fn duplicate(info: *const Info) Info {
+            return .{
+                .file_name = info.file_name.takeReference(),
+                .line_no = info.line_no,
+                .column_no = info.column_no,
+            };
+        }
+
+        pub fn deinit(info: *Info) void {
+            info.file_name.dropReference();
+            info.* = undefined;
+        }
+    };
+
+    info: Info,
     hash: std.atomic.Value(?*u256),
 
-    pub fn new(bytes: []const u8, file_name: OptionalValue, line: u32) !*Source {
+    pub fn new(bytes: []const u8, info: Info) !*Source {
         const obj = try String.newObject(bytes);
 
         obj.invalidateInternalRep();
         obj.vtable = &vtable;
         const as_source = obj.asType(Source).?;
         as_source.* = .{
-            .file_name = file_name.takeReference(),
-            .line_no = line,
+            .info = .duplicate(info),
             .hash = .init(null),
         };
 
         return as_source;
     }
 
-    pub fn newFromEscaped(escaped: []const u8, file_name: OptionalValue, line: u32) !*Source {
+    pub fn newFromEscaped(escaped: []const u8, file_name: OptionalValue, line: u32, column: u32) !*Source {
         const obj = (try String.newFromEscaped(escaped)).asHead();
 
         obj.invalidateInternalRep();
         obj.vtable = &vtable;
         const as_source = obj.asType(Source).?;
         as_source.* = .{
-            .file_name = file_name.takeReference(),
-            .line_no = line,
+            .info = .{
+                .file_name = file_name.takeReference(),
+                .line_no = line,
+                .column_no = column,
+            },
             .hash = .init(null),
         };
 
@@ -742,9 +763,9 @@ pub const Index = struct {
         if (Integer.asInt(shim.current())) |int| return .{ .index = int, .is_relative = false };
 
         const raw = shim.current().raw;
-        switch (raw.tag) {
+        switch (raw.common.tag) {
             .integer => {
-                return .{ .index = raw.as.integer, .is_relative = false };
+                return .{ .index = raw.integer.value, .is_relative = false };
             },
             else => return (try shimmerFrom(det, shim)).*,
         }
@@ -1422,8 +1443,7 @@ pub const List = struct {
         for (items, new_items[0..items.len]) |item, *new_item| {
             new_item.* = item.takeReference();
         }
-        new_list.body.items = new_items[0..items.len];
-        new_list.body.capacity = capacity;
+        new_list.body.* = .{ .items = new_items[0..items.len], .capacity = capacity };
 
         return new_list.body;
     }
@@ -1438,8 +1458,7 @@ pub const List = struct {
         for (shims, new_items[0..shims.len]) |shim, *new_item| {
             new_item.* = shim.current().takeReference();
         }
-        new_list.body.items = new_items[0..shims.len];
-        new_list.body.capacity = capacity;
+        new_list.body.* = .{ .items = new_items[0..shims.len], .capacity = capacity };
 
         return new_list.body;
     }
@@ -1630,9 +1649,9 @@ pub const List = struct {
                 .simple_string, .escaped_string => {
                     const token_value = bytes[next_token.loc.start..next_token.loc.end];
                     const source = if (next_token.tag == .escaped_string)
-                        try Source.newFromEscaped(token_value, file_name.takeReference(), next_token.loc.line_no)
+                        try Source.newFromEscaped(token_value, file_name, next_token.loc.line_no)
                     else
-                        try Source.new(token_value, file_name.takeReference(), next_token.loc.line_no);
+                        try Source.new(token_value, file_name, next_token.loc.line_no);
                     errdefer source.asHead().dropReference();
 
                     try new_items.append(heap.global_gpa, source.asHead().asValue());
@@ -1674,8 +1693,10 @@ pub const List = struct {
         for (as_list.items, new_items[0..as_list.items.len]) |item, *new_item| {
             new_item.* = item.takeReference();
         }
-        new_obj.body.items = new_items[0..as_list.items.len];
-        new_obj.body.capacity = as_list.capacity;
+        new_obj.body.* = .{
+            .items = new_items[0..as_list.items.len],
+            .capacity = as_list.capacity,
+        };
 
         return new_obj.head;
     }

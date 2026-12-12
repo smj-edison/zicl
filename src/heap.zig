@@ -64,8 +64,6 @@ var test_environ: ?struct {
 } = if (builtin.is_test) null else @compileError("not testing");
 /// Get the test environment, which is lazily generated.
 fn getTestEnviron() *const std.process.Environ.Map {
-    if (!builtin.is_test) @compileError("not testing");
-
     if (test_environ) |*val| return &val.map;
     // Use the heap allocator as it will outlive the provided gpa.
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -340,23 +338,21 @@ pub const LazyFnRegistry = struct {
 
 pub const InternedString = extern struct {
     ptr: [*:0]const u8,
-    len: u16,
+    len: u32,
 
     /// `bytes` is never copied or freed, so it must live for the rest of the
     /// program, such as a string literal or `@errorName`.
     pub fn new(bytes: [:0]const u8) InternedString {
-        assert(bytes.len <= std.math.maxInt(u16));
+        assert(bytes.len <= std.math.maxInt(u32));
         return .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) };
     }
 
     /// `bytes` is never copied or freed, so it must live for the rest of the
     /// program, such as a string literal or `@errorName`.
     pub fn newValue(bytes: [:0]const u8) Value {
-        assert(bytes.len <= std.math.maxInt(u16));
+        assert(bytes.len <= std.math.maxInt(u32));
         return .fromRep(.{
-            .tag = .interned,
-            .as = .{ .interned = bytes.ptr },
-            .interned_string_len = @intCast(bytes.len),
+            .interned = .{ .len = @intCast(bytes.len), .ptr = bytes.ptr },
         });
     }
 
@@ -365,7 +361,7 @@ pub const InternedString = extern struct {
     }
 };
 
-const ValueRep = extern struct {
+const ValueRep = extern union {
     comptime {
         assert(@sizeOf(ValueRep) <= 16);
     }
@@ -377,55 +373,79 @@ const ValueRep = extern struct {
         integer,
         float,
         interned,
+        script_command,
         external = 255,
     };
 
-    as: extern union {
-        pointer: *Object,
-        float: f64,
-        integer: i64,
-        boolean: bool,
-        interned: [*:0]const u8,
-    },
-    /// Used to store the interned string length, in the case that the
-    /// `tag` type is .interned. I couldn't get the C ABI to keep
-    /// `ValueRep`'s size inside two words otherwise.
-    interned_string_len: u16 = 0,
-    tag: Tag,
+    pub const ScriptCommand = extern struct {
+        line: u32,
+        column: u32,
+        word_count: u32,
+    };
+
+    common: extern struct { tag: Tag },
+    none: extern struct { tag: Tag = .none },
+    pointer: extern struct { tag: Tag = .pointer, value: *Object },
+    float: extern struct { tag: Tag = .float, value: f64 },
+    integer: extern struct { tag: Tag = .integer, value: i64 },
+    boolean: extern struct { tag: Tag = .boolean, value: bool },
+    interned: extern struct { tag: Tag = .interned, len: u32, ptr: [*:0]const u8 },
+    script_command: extern struct { tag: Tag = .script_command, value: ScriptCommand },
+    external: extern struct { tag: Tag = .external, value: ?*anyopaque },
+
+    pub const CacheKey = packed struct(u72) {
+        value: u64,
+        tag: Tag,
+    };
 
     pub fn asPtr(rep: ValueRep) ?*Object {
-        if (rep.tag == .pointer) return rep.as.pointer;
+        if (rep.common.tag == .pointer) return rep.pointer.value;
         return null;
     }
 
     pub fn asInlineInt(rep: ValueRep) ?i64 {
-        if (rep.tag == .integer) return rep.as.integer;
+        if (rep.common.tag == .integer) return rep.integer.value;
         return null;
     }
 
     pub fn asInlineFloat(rep: ValueRep) ?f64 {
-        if (rep.tag == .float) return rep.as.float;
+        if (rep.common.tag == .float) return rep.float.value;
         return null;
     }
 
     pub fn asInlineBool(rep: ValueRep) ?bool {
-        if (rep.tag == .boolean) return rep.as.boolean;
+        if (rep.common.tag == .boolean) return rep.boolean.value;
+        return null;
+    }
+
+    pub fn asScriptCommand(rep: ValueRep) ?ScriptCommand {
+        if (rep.common.tag == .script_command) return rep.script_command.value;
+        return null;
+    }
+
+    pub fn asScriptCommandMut(rep: *ValueRep) ?*ScriptCommand {
+        if (rep.common.tag == .script_command) return &rep.script_command.value;
         return null;
     }
 
     pub fn asInterned(rep: ValueRep) ?InternedString {
-        if (rep.tag == .interned) return rep.as.interned;
+        if (rep.common.tag == .interned) return .{
+            .ptr = rep.interned.ptr,
+            .len = rep.interned.len,
+        };
+        return null;
     }
 
     /// Must be a primitive.
     pub fn box(rep: ValueRep) !*Object {
-        return switch (rep.tag) {
+        return switch (rep.common.tag) {
             .none => unreachable,
             .pointer => unreachable,
-            .integer => (try objects.Integer.newBoxed(rep.as.integer)).asHead(),
-            .boolean => try objects.String.newObject(if (rep.as.boolean) "true" else "false"),
-            .interned => try objects.String.newObject(rep.as.interned[0..rep.interned_string_len]),
-            .float => (try objects.Float.newBoxed(rep.as.float)).asHead(),
+            .integer => (try objects.Integer.newBoxed(rep.integer.value)).asHead(),
+            .boolean => try objects.String.newObject(if (rep.boolean.value) "true" else "false"),
+            .interned => try objects.String.newObject(rep.interned.ptr[0..rep.interned.len]),
+            .float => (try objects.Float.newBoxed(rep.float.value)).asHead(),
+            .script_command => unreachable,
             .external => @panic("external value used"),
         };
     }
@@ -433,10 +453,10 @@ const ValueRep = extern struct {
     /// This never falsely says that two values are equal if they're not,
     /// but it may say two values aren't the same when they are.
     pub fn quickEquals(a: ValueRep, b: ValueRep) bool {
-        switch (a.tag) {
+        switch (a.common.tag) {
             .integer => {
-                switch (b.tag) {
-                    .integer => return a.as.integer == b.as.integer,
+                switch (b.common.tag) {
+                    .integer => return a.integer.value == b.integer.value,
                     .float, .boolean => return false,
                     else => {
                         // Still need to fall through, because an interned string
@@ -445,22 +465,22 @@ const ValueRep = extern struct {
                 }
             },
             .float => {
-                switch (b.tag) {
-                    .float => return a.as.float == b.as.float,
+                switch (b.common.tag) {
+                    .float => return a.float.value == b.float.value,
                     .integer, .boolean => return false,
                     else => {},
                 }
             },
             .boolean => {
-                switch (b.tag) {
-                    .boolean => return a.as.boolean == b.as.boolean,
+                switch (b.common.tag) {
+                    .boolean => return a.boolean.value == b.boolean.value,
                     .integer, .float => return false,
                     else => {},
                 }
             },
             .interned => {
-                switch (b.tag) {
-                    .interned => if (a.as.interned == b.as.interned) return true,
+                switch (b.common.tag) {
+                    .interned => if (a.interned.ptr == b.interned.ptr) return true,
                     else => {},
                 }
                 // If the two value string pointers weren't identical, they may
@@ -468,12 +488,13 @@ const ValueRep = extern struct {
                 // source. Hence, we fall through.
             },
             .pointer => {
-                switch (b.tag) {
-                    .pointer => if (a.as.pointer == b.as.pointer) return true,
+                switch (b.common.tag) {
+                    .pointer => if (a.pointer.value == b.pointer.value) return true,
                     else => {},
                 }
             },
-            .none => return b.tag == .none,
+            .none => return b.common.tag == .none,
+            .script_command => unreachable,
             .external => return false,
         }
         return false;
@@ -482,12 +503,12 @@ const ValueRep = extern struct {
 
 pub const interned_empty_string = InternedString.newValue("");
 pub const OptionalValue = extern struct {
-    pub const none: OptionalValue = .{ .raw = .{ .tag = .none, .as = undefined } };
+    pub const none: OptionalValue = .{ .raw = .{ .none = .{} } };
 
     raw: ValueRep,
 
     pub fn isNone(optional: OptionalValue) bool {
-        return optional.raw.tag == .none;
+        return optional.raw.common.tag == .none;
     }
 
     pub fn isSome(optional: OptionalValue) bool {
@@ -495,7 +516,7 @@ pub const OptionalValue = extern struct {
     }
 
     pub fn asValue(optional: OptionalValue) ?Value {
-        switch (optional.raw.tag) {
+        switch (optional.raw.common.tag) {
             .none => return null,
             else => return Value.fromRep(optional.raw),
         }
@@ -503,7 +524,7 @@ pub const OptionalValue = extern struct {
 
     pub fn fromValue(value: ?Value) OptionalValue {
         if (value) |val| return val.asOptional();
-        return .{ .raw = .{ .tag = .none, .as = undefined } };
+        return .none;
     }
 
     pub fn takeReference(optional: OptionalValue) OptionalValue {
@@ -541,14 +562,31 @@ pub const OptionalValue = extern struct {
 };
 
 pub const Value = extern struct {
+    pub const ScriptCommand = ValueRep.ScriptCommand;
+    pub const CacheKey = ValueRep.CacheKey;
+
     raw: ValueRep,
+
+    pub fn getCacheKey(value: Value) CacheKey {
+        const rep = value.raw;
+        return switch (rep.common.tag) {
+            .pointer => .{ .tag = .pointer, .value = @backingInt(rep.pointer.value.getCacheId()) },
+            .integer => .{ .tag = .integer, .value = @bitCast(rep.integer.value) },
+            .float => .{ .tag = .float, .value = @bitCast(rep.float.value) },
+            .boolean => .{ .tag = .boolean, .value = @intFromBool(rep.boolean.value) },
+            .interned => .{ .tag = .interned, .value = @intFromPtr(rep.interned.ptr) },
+            .none => unreachable,
+            .script_command => unreachable,
+            .external => @panic("external value used"),
+        };
+    }
 
     pub fn asOptional(value: Value) OptionalValue {
         return .{ .raw = value.raw };
     }
 
     pub fn fromRep(rep: ValueRep) Value {
-        assert(rep.tag != .none);
+        assert(rep.common.tag != .none);
         return .{ .raw = rep };
     }
 
@@ -566,6 +604,18 @@ pub const Value = extern struct {
 
     pub fn asInlineBool(value: Value) ?bool {
         return value.raw.asInlineBool();
+    }
+
+    pub fn asScriptCommand(value: Value) ?ScriptCommand {
+        return value.raw.asScriptCommand();
+    }
+
+    pub fn asScriptCommandMut(value: *Value) ?*ScriptCommand {
+        return value.raw.asScriptCommandMut();
+    }
+
+    pub fn asInterned(value: Value) ?InternedString {
+        return value.raw.asInterned();
     }
 
     pub fn asType(value: Value, T: type) ?*T {
@@ -657,29 +707,34 @@ pub const Value = extern struct {
     }
 
     pub fn newInt(value: i64) Value {
-        return .{ .raw = .{ .tag = .integer, .as = .{ .integer = value } } };
+        return .{ .raw = .{ .integer = .{ .value = value } } };
     }
 
     pub fn newFloat(value: f64) Value {
-        return .{ .raw = .{ .tag = .float, .as = .{ .float = value } } };
+        return .{ .raw = .{ .float = .{ .value = value } } };
     }
 
     pub fn newBool(value: bool) Value {
-        return .{ .raw = .{ .tag = .boolean, .as = .{ .boolean = value } } };
+        return .{ .raw = .{ .boolean = .{ .value = value } } };
+    }
+
+    pub fn newScriptCommand(value: ScriptCommand) Value {
+        return .{ .raw = .{ .script_command = .{ .value = value } } };
     }
 
     pub fn getString(value: Value) ![:0]const u8 {
-        switch (value.raw.tag) {
+        switch (value.raw.common.tag) {
             .none => unreachable,
             .float => {
                 var buf: [350]u8 = undefined;
-                const rendered = objects.Float.renderFloat(value.raw.as.float, &buf);
+                const rendered = objects.Float.renderFloat(value.raw.float.value, &buf);
                 return try local_arena.dupeSentinel(u8, rendered, 0);
             },
-            .pointer => return try value.raw.as.pointer.getString(),
-            .integer => return try std.fmt.allocPrintSentinel(local_arena, "{}", .{value.raw.as.integer}, 0),
-            .boolean => return if (value.raw.as.boolean) "true" else "false",
-            .interned => return value.raw.as.interned[0..value.raw.interned_string_len :0],
+            .pointer => return try value.raw.pointer.value.getString(),
+            .integer => return try std.fmt.allocPrintSentinel(local_arena, "{}", .{value.raw.integer.value}, 0),
+            .boolean => return if (value.raw.boolean.value) "true" else "false",
+            .interned => return value.raw.interned.ptr[0..value.raw.interned.len :0],
+            .script_command => unreachable,
             .external => @panic("external value used"),
         }
     }
@@ -690,13 +745,14 @@ pub const Value = extern struct {
         comptime assert(std.fmt.count("{}", .{-std.math.floatMin(f64)}) + 1 <= 350); // + 1 for null.
         comptime assert(std.fmt.count("{}", .{-std.math.floatMax(f64)}) + 1 <= 350);
 
-        switch (value.raw.tag) {
+        switch (value.raw.common.tag) {
             .none => unreachable,
-            .float => return objects.Float.renderFloat(value.raw.as.float, buf),
-            .pointer => return try value.raw.as.pointer.getString(),
-            .integer => return std.fmt.bufPrintSentinel(buf, "{}", .{value.raw.as.integer}, 0) catch unreachable,
-            .boolean => return if (value.raw.as.boolean) "true" else "false",
-            .interned => return value.raw.as.interned[0..value.raw.interned_string_len :0],
+            .float => return objects.Float.renderFloat(value.raw.float.value, buf),
+            .pointer => return try value.raw.pointer.value.getString(),
+            .integer => return std.fmt.bufPrintSentinel(buf, "{}", .{value.raw.integer.value}, 0) catch unreachable,
+            .boolean => return if (value.raw.boolean.value) "true" else "false",
+            .interned => return value.raw.interned.ptr[0..value.raw.interned.len :0],
+            .script_command => unreachable,
             .external => @panic("external value used"),
         }
     }
@@ -1004,14 +1060,39 @@ pub const strpatch = struct {
 
         // The body caches the codepoint length of normal strings.
         string.* = .{};
-        if (options.trace_mem) {
-            const final_bytes: []const u8 = switch (obj.getStringDetails()) {
-                .normal => |bytes| bytes,
-                .special => |special| special.getString(),
-                .none => unreachable,
-            };
-            leak_check.globalTrace(obj, .{ .set_string = .{ .set_to = leak_check.dupeForTrace(final_bytes) } });
+        obj.commitStringMutation();
+    }
+};
+
+pub const CacheId = enum(u64) {
+    unassigned = 0,
+    _,
+
+    var global_chunk: std.atomic.Value(u32) = .init(0);
+    threadlocal var local_prefix: u64 = 0;
+    threadlocal var local_counter: u32 = 0;
+
+    noinline fn refill() void {
+        const chunk = if (options.threading)
+            global_chunk.fetchAdd(1, .monotonic)
+        else blk: {
+            const c = global_chunk.raw;
+            global_chunk.raw += 1;
+            break :blk c;
+        };
+        assert(chunk != std.math.maxInt(u32));
+        local_prefix = @as(u64, chunk) << 32;
+        local_counter = 1;
+    }
+
+    pub fn next() CacheId {
+        if (local_counter == 0) {
+            @branchHint(.cold);
+            refill();
         }
+        const id = local_prefix | local_counter;
+        local_counter +%= 1;
+        return @fromBackingInt(@intCast(id));
     }
 };
 
@@ -1074,6 +1155,8 @@ pub const Object = extern struct {
 
     vtable: *const VTable,
 
+    cache_id: CacheId,
+
     ref_count: u32,
     metadata: Metadata,
     /// Located here for layout reasons, but consider it grouped with `string`.
@@ -1122,7 +1205,15 @@ pub const Object = extern struct {
     }
 
     pub fn asValue(obj: *Object) Value {
-        return Value.fromRep(.{ .tag = .pointer, .as = .{ .pointer = obj } });
+        return Value.fromRep(.{ .pointer = .{ .value = obj } });
+    }
+
+    pub fn getCacheId(obj: *Object) CacheId {
+        if (obj.cache_id == .unassigned) {
+            assert(!obj.metadata.cross_thread);
+            obj.cache_id = .next();
+        }
+        return obj.cache_id;
     }
 
     pub fn canMutate(obj: *const Object) bool {
@@ -1150,6 +1241,7 @@ pub const Object = extern struct {
         const obj = try global_gpa.create(Object);
         obj.* = .{
             .vtable = vtable,
+            .cache_id = .unassigned,
             .ref_count = 1,
             .metadata = .{},
             .hash_metadata = .init(.{}),
@@ -1201,6 +1293,9 @@ pub const Object = extern struct {
         // `~parent` to every enclosing scope, so re-walking on each capture
         // turns marking a closure's scope into a walk of the entire chain.
         if (obj.metadata.cross_thread) return;
+
+        // Assign before publishing so cross-thread reads never need atomics.
+        if (obj.cache_id == .unassigned) obj.cache_id = .next();
 
         // Marked before recursing, so a graph that reaches back into itself
         // terminates on the check above rather than recursing forever.
@@ -1557,10 +1652,27 @@ pub const Object = extern struct {
         obj.freeStringInner();
     }
 
-    /// This is separate from `invalidateString`, as I plan to have richer
-    /// in-place mutation semantics in the future.
+    /// Call after mutating an object's internal rep in place. Invalidates the
+    /// stale string rep and clears `cache_id` so caches re-key on next use.
     pub fn commitMutation(obj: *Object) void {
         obj.invalidateString();
+        obj.cache_id = .unassigned;
+    }
+
+    /// Call after mutating an object's string rep directly in place (e.g.
+    /// `strpatch.patch`), keeping the new string rep while clearing
+    /// `cache_id` so caches re-key on next use.
+    pub fn commitStringMutation(obj: *Object) void {
+        assert(obj.canMutate());
+        obj.cache_id = .unassigned;
+        if (options.trace_mem) {
+            const final_bytes: []const u8 = switch (obj.getStringDetails()) {
+                .normal => |bytes| bytes,
+                .special => |special| special.getString(),
+                .none => unreachable,
+            };
+            leak_check.globalTrace(obj, .{ .set_string = .{ .set_to = leak_check.dupeForTrace(final_bytes) } });
+        }
     }
 
     pub fn invalidateInternalRep(obj: *Object) void {
@@ -1634,6 +1746,7 @@ pub const Object = extern struct {
 
     pub fn duplicateHeadOnto(src: *const Object, dest: *Object) error{OutOfMemory}!void {
         dest.vtable = src.vtable;
+        dest.cache_id = src.cache_id;
         dest.metadata = .{
             .cross_thread = false,
         };

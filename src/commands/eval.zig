@@ -86,8 +86,7 @@ pub fn uplevelCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         (try objects.List.newFromShimmerables(args[script_start..])).asHead().asValue();
     defer script.dropReference();
 
-    const cache_key = @as(u256, interp.call_frames.items[target_frame].signature.cache_id) ^ try script.getHashNoRegister();
-    return interp.evalValueInner(target_frame, script, cache_key);
+    return interp.evalValueInFrame(target_frame, script, null);
 }
 
 pub fn evalCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
@@ -265,7 +264,7 @@ fn closureHelper(interp: *Interp, args: []Shimmerable, mode: enum { function, me
             .optional_values = optional_values,
             .has_args_parameter = parsed_args.has_args_parameter,
             .is_method = mode == .method,
-            .cache_id = evaltypes.Closure.closure_cache_id.fetchAdd(1, .monotonic),
+            .closure_id = .next(),
         };
 
         closure_obj.body.content = closure_content;
@@ -1383,11 +1382,128 @@ test "stack trace in command substitution" {
     try memutil.checkAllocationFailures(.exhaustive, testStackTraceInCommandSubstitution, .{});
 }
 
+fn testStackTraceIdenticalTextAtTwoLines(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // Both bodies have the same text and run in the same scope. The nested
+    // body's location comes from the parse, so the second must not reuse the
+    // first's parse, or the error would point at line 2.
+    const script =
+        \\ catch { if {true} {
+        \\   / 1 0
+        \\ } }
+        \\ eval { if {true} {
+        \\   / 1 0
+        \\ } }
+    ;
+    try interp.testExpectScriptError(error.EvalError, "division by zero", script);
+    try testing.expectEqualStrings("{} {} 5 {/ 1 0}", try traceString(&interp));
+}
+
+test "stack trace for identical text at two lines" {
+    try memutil.checkAllocationFailures(.exhaustive, testStackTraceIdenticalTextAtTwoLines, .{});
+}
+
+fn testStackTraceInEvaluatedList(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // A list has no location of its own, so the trace uses its first word's,
+    // which is where [list] was called.
+    const script =
+        \\ set x 1
+        \\ set cmd [list / 1 0]
+        \\ eval $cmd
+    ;
+    try interp.testExpectScriptError(error.EvalError, "division by zero", script);
+    try testing.expectEqualStrings("{} {} 2 {/ 1 0}", try traceString(&interp));
+}
+
+test "stack trace in an evaluated list" {
+    try memutil.checkAllocationFailures(.exhaustive, testStackTraceInEvaluatedList, .{});
+}
+
+fn testStackTraceInEvaluatedListWithString(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // Generating the list's string doesn't send it down the script path, so
+    // the location still comes from where [list] was called.
+    const script =
+        \\ set x 1
+        \\ set cmd [list / 1 0]
+        \\ set copy "<$cmd>"
+        \\ eval $cmd
+    ;
+    try interp.testExpectScriptError(error.EvalError, "division by zero", script);
+    try testing.expectEqualStrings("{} {} 2 {/ 1 0}", try traceString(&interp));
+}
+
+test "stack trace in an evaluated list with a generated string" {
+    try memutil.checkAllocationFailures(.exhaustive, testStackTraceInEvaluatedListWithString, .{});
+}
+
+fn testEvalListParsedFromScript(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // `$s` becomes a list of six items, but it still holds the string it was
+    // parsed from, which is two commands.
+    try interp.testExpectScriptResult("1 2",
+        \\ set s "set a 1\nset b 2"
+        \\ llength $s
+        \\ eval $s
+        \\ list $a $b
+    );
+}
+
+test "eval of a list parsed from a script runs the script" {
+    try memutil.checkAllocationFailures(.exhaustive, testEvalListParsedFromScript, .{});
+}
+
+fn testStackTraceInClosureWithListBody(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // A closure's body goes through the same list path as [eval], so the
+    // location comes from where [list] built the body.
+    const script =
+        \\ set x 1
+        \\ fn f {} [list / 1 0]
+        \\ f
+    ;
+    try interp.testExpectScriptError(error.EvalError, "division by zero", script);
+    try testing.expectEqualStrings("f {} 2 {/ 1 0} {} {} 3 f", try traceString(&interp));
+}
+
+test "stack trace in a closure whose body is a list" {
+    try memutil.checkAllocationFailures(.exhaustive, testStackTraceInClosureWithListBody, .{});
+}
+
+fn testClosureTextEvaluatedAsScript(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // [eval] caches the parse of `c` as a script, whatever running it does, so
+    // calling `c` must not find that parse as its body. Without a scope, the
+    // closure can't see any commands, so its body is empty.
+    try interp.testExpectScriptResult("",
+        \\ set c {fn impl {{} {}}}
+        \\ catch {eval $c}
+        \\ apply $c
+    );
+}
+
+test "closure text evaluated as a script still runs its body" {
+    try memutil.checkAllocationFailures(.exhaustive, testClosureTextEvaluatedAsScript, .{});
+}
+
 fn testStackTraceLineNumberCorrectDedup(ta: std.mem.Allocator) !void {
     var interp = try common.testStart(ta);
     defer common.testFinish(&interp);
 
-    // foo and bar have identical body text. Each closure has a unique cache_id, so each
+    // foo and bar have identical body text. Each closure has a unique `closure_id`, so each
     // body gets its own parsed_scripts entry — no sharing. The absolute line for each
     // must be correct, coming from source_info.line_no on the body Handle.
     //
@@ -1418,7 +1534,7 @@ fn testStackTraceLineNumberCorrectDedup(ta: std.mem.Allocator) !void {
     ;
     const count_before_bar = interp.parsed_scripts.mapping.count();
     try interp.testExpectScriptError(error.EvalError, "division by zero", script_bar);
-    // bar has a distinct cache_id from foo, so it gets its own parsed_scripts entry even
+    // bar has a distinct `closure_id` from foo, so it gets its own parsed_scripts entry even
     // though the body text is identical -- the ParsedScript is NOT shared.
     try testing.expectEqual(count_before_bar + 2, interp.parsed_scripts.mapping.count());
     try testing.expectEqualStrings("bar {} 5 {/ 1 0} {} {} 7 bar", try traceString(&interp));
@@ -1600,4 +1716,61 @@ fn testExprComparisonIsStrict(ta: std.mem.Allocator) !void {
 
 test "expr comparisons stay strictly numeric, no implicit casting" {
     try memutil.checkAllocationFailures(.exhaustive, testExprComparisonIsStrict, .{});
+}
+
+fn testListEval(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // A list runs as one command with its elements as the words, so a
+    // word keeps whatever it carries, here a source location, instead of
+    // being reparsed from the list's string form.
+    try interp.testExpectScriptResult("lib.tcl 7",
+        \\set body [vm source {body} lib.tcl 7]
+        \\eval [list set copy $body]
+        \\vm source $copy
+    );
+    try interp.testExpectScriptResult("lib.tcl 7",
+        \\set body [vm source {body} lib.tcl 7]
+        \\fn bind {value} { uplevel 1 [list set copy $value] }
+        \\bind $body
+        \\vm source $copy
+    );
+
+    // Same command as parsing the string form would give, including words
+    // with spaces and an empty script.
+    try interp.testExpectScriptResult("a {b c}", "eval [list list a {b c}]");
+    try interp.testExpectScriptResult("", "eval [list]");
+    try interp.testExpectScriptError(error.EvalError, "boom", "eval [list error boom]");
+
+    // Once a list has a string form, it's parsed as usual.
+    try interp.testExpectScriptResult("3",
+        \\set script [list expr {1 + 2}]
+        \\string length $script
+        \\eval $script
+    );
+}
+
+test "a list evaluates its elements directly as words" {
+    try memutil.checkAllocationFailures(.exhaustive, testListEval, .{});
+}
+
+fn testSourceFileNameReleased(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // Parsing an expression or a list out of a value with a source location
+    // copies that location onto the parsed words, which must each hold their
+    // own reference to the file name and nothing more.
+    try interp.testExpectScriptResult("2 5",
+        \\eval [vm source {
+        \\    set sum [expr {1 + 1}]
+        \\    set f [fn {x} {return $x}]
+        \\    list $sum [f 5]
+        \\} lib.tcl 1]
+    );
+}
+
+test "parsing source-tagged values releases the file name" {
+    try memutil.checkAllocationFailures(.exhaustive, testSourceFileNameReleased, .{});
 }

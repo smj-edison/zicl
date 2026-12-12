@@ -45,8 +45,9 @@ typedef enum Zicl_RetCode : int {
 
 /* ===== Core value types ===== */
 
-/* The representation of values in Zicl. We use a 8 byte payload, along
- * with a 1 byte tag and 2 byte "extra" value. */
+/* The representation of values in Zicl. Every variant begins with
+ * `Zicl_ValTag tag` (a C/C++ common initial sequence), keeping the whole union
+ * within 16 bytes while letting each variant use the remaining bytes freely. */
 
 typedef enum Zicl_ValTag : uint8_t {
     ZICL_TAG_NONE = 0,
@@ -55,25 +56,53 @@ typedef enum Zicl_ValTag : uint8_t {
     ZICL_TAG_INTEGER,
     ZICL_TAG_FLOAT,
     ZICL_TAG_INTERNED,
+    /* Internal use only. */
+    ZICL_TAG_SCRIPT_COMMAND,
     /* If you want to pass around a custom data structure, tag it with
      * ZICL_TAG_EXTERNAL. As long as you don't generate a string for it directly
      * or indirectly, you can use it like a Zicl value (put it in a list, or a
      * dictionary value, etc). */
     ZICL_TAG_EXTERNAL = 255,
 } Zicl_ValTag;
-typedef struct Zicl_ValRep {
-    union {
+typedef union Zicl_ValRep {
+    struct {
+        Zicl_ValTag tag;
+    } common;
+    struct {
+        Zicl_ValTag tag;
+    } none;
+    struct {
+        Zicl_ValTag tag;
         /* Heap-allocated object, used for non-primitive variants. */
-        struct Zicl_Obj *pointer;
-        double float_val;
-        int64_t integer;
-        bool boolean;
-        const char *interned;
-        void *external;
-    } as;
-    /* Only meaningful when `tag` is ZICL_TAG_INTERNED. */
-    uint16_t interned_string_len;
-    Zicl_ValTag tag;
+        struct Zicl_Obj *value;
+    } pointer;
+    struct {
+        Zicl_ValTag tag;
+        double value;
+    } float_val;
+    struct {
+        Zicl_ValTag tag;
+        int64_t value;
+    } integer;
+    struct {
+        Zicl_ValTag tag;
+        bool value;
+    } boolean;
+    struct {
+        Zicl_ValTag tag;
+        uint32_t len;
+        const char *ptr;
+    } interned;
+    struct {
+        Zicl_ValTag tag;
+        uint32_t line;
+        uint32_t column;
+        uint32_t word_count;
+    } script_command;
+    struct {
+        Zicl_ValTag tag;
+        void *value;
+    } external;
 } Zicl_ValRep;
 
 /* A guaranteed non-null Value. */
@@ -86,13 +115,13 @@ typedef struct Zicl_OptVal {
     Zicl_ValRep raw;
 } Zicl_OptVal;
 
-#define ZICL_NONE ((Zicl_OptVal){{{0}, 0, ZICL_TAG_NONE}})
+#define ZICL_NONE ((Zicl_OptVal){ .raw = { .none = { .tag = ZICL_TAG_NONE } } })
 
 static inline bool Zicl_IsNone(Zicl_OptVal value) {
-    return value.raw.tag == ZICL_TAG_NONE;
+    return value.raw.common.tag == ZICL_TAG_NONE;
 }
 static inline bool Zicl_IsSome(Zicl_OptVal value) {
-    return value.raw.tag != ZICL_TAG_NONE;
+    return value.raw.common.tag != ZICL_TAG_NONE;
 }
 
 /* Narrow an optional. Asserts that `value` is not none. */
@@ -113,11 +142,11 @@ ZICL_NORETURN void Zicl_InternStrTooLong(void);
 /* Create an interned string value. `ptr` must have a static lifetime. */
 static inline Zicl_Val Zicl_InternStr(const char *ptr) {
     size_t len = strlen(ptr);
-    if (len > 0xffff) Zicl_InternStrTooLong();
+    if (len > UINT32_MAX) Zicl_InternStrTooLong();
     Zicl_Val v;
-    v.raw.as.interned = ptr;
-    v.raw.interned_string_len = (uint16_t)len;
-    v.raw.tag = ZICL_TAG_INTERNED;
+    v.raw.interned.tag = ZICL_TAG_INTERNED;
+    v.raw.interned.len = (uint32_t)len;
+    v.raw.interned.ptr = ptr;
     return v;
 }
 
@@ -172,6 +201,7 @@ typedef struct Zicl_Obj {
      * a byte string or a pointer to a `SpecialString`. */
     void *string;
     const Zicl_ObjVTable *vtable;
+    uint64_t cache_id;
     /* Accessed with atomics when crossthread. */
     uint32_t ref_count;
     uint8_t metadata;
@@ -244,7 +274,7 @@ Zicl_Val Zicl_Ref(Zicl_Val value);
     do {                                                        \
         Zicl_ValRep zicl_swap_old = (slot)->raw;                \
         (slot)->raw = (new_value).raw;                          \
-        if (zicl_swap_old.tag != ZICL_TAG_NONE) {               \
+        if (zicl_swap_old.common.tag != ZICL_TAG_NONE) {        \
             Zicl_DropRef((Zicl_Val){ zicl_swap_old });          \
         }                                                       \
     } while (0)
@@ -295,7 +325,7 @@ uint32_t *Zicl_RefCountPtr(Zicl_Val value);
 
 /* Get the active value of the `Zicl_Shim`. */
 static inline Zicl_Val Zicl_Current(const Zicl_Shim *shim) {
-    if (shim->shimmered.raw.tag != ZICL_TAG_NONE) return Zicl_Unwrap(shim->shimmered);
+    if (shim->shimmered.raw.common.tag != ZICL_TAG_NONE) return Zicl_Unwrap(shim->shimmered);
     return shim->original;
 };
 /* The string rep of the `Zicl_Shim`'s active value. If OOM occurs, will
@@ -316,7 +346,7 @@ void Zicl_ShimDiscardChanges(Zicl_Shim *shim);
  * kind of pointer Zicl_NewObj hands back as *out_body. NULL on OOM. */
 
 /* Before you want to shimmer an object, call this. After you call this,
- * you can modify `Zicl_Current(shim).as.pointer->body_backing`. */
+ * you can modify `Zicl_Current(shim).raw.pointer.value->body_backing`. */
 void *Zicl_PrepareToShimmer(Zicl_Shim *shim, const Zicl_ObjVTable *vtable);
 
 /* ===== Interpreter ===== */
@@ -350,8 +380,10 @@ Zicl_Val Zicl_GetErrorStack(Zicl_Interp *interp);
 Zicl_RetCode Zicl_MakeErrorMessage(Zicl_Interp *interp);
 Zicl_OptVal Zicl_GetClosureNameBeingEvaluated(Zicl_Interp *interp);
 uint32_t Zicl_CurrentEvalFrameIdx(Zicl_Interp *interp);
-Zicl_Val Zicl_GetScriptBeingEvaluated(Zicl_Interp *interp);
-Zicl_Val Zicl_EvalFrameScript(Zicl_Interp *interp, uint32_t frame);
+/* The source info for the script currently evaluating, or null if non-existent.
+ * Remains alive as long as the stack frame it's from is alive. */
+const struct Zicl_Source *Zicl_CurrentEvalFrameSourceInfo(Zicl_Interp *interp);
+const struct Zicl_Source *Zicl_EvalFrameSourceInfo(Zicl_Interp *interp, uint32_t frame);
 Zicl_Val Zicl_GetResult(Zicl_Interp *interp);
 void Zicl_SetResult(Zicl_Interp *interp, Zicl_Val value);
 void Zicl_SetResultOwning(Zicl_Interp *interp, Zicl_Val value);
@@ -410,27 +442,24 @@ static inline int Zicl_NewStringFormatted(Zicl_Val *out, const char *fmt, ...) {
 
 /* Infallible, as this returns a primitive. */
 static inline Zicl_Val Zicl_NewLong(int64_t value) {
-    return (Zicl_Val){ .raw = {
-        .as = { .integer = value },
-        .interned_string_len = 0,
-        .tag = ZICL_TAG_INTEGER
-    } };
+    return (Zicl_Val){ .raw = { .integer = {
+        .tag = ZICL_TAG_INTEGER,
+        .value = value,
+    } } };
 };
 /* Infallible, as this returns a primitive. */
 static inline Zicl_Val Zicl_NewDouble(double value) {
-    return (Zicl_Val){ .raw = {
-        .as = { .float_val = value },
-        .interned_string_len = 0,
-        .tag = ZICL_TAG_FLOAT
-    } };
+    return (Zicl_Val){ .raw = { .float_val = {
+        .tag = ZICL_TAG_FLOAT,
+        .value = value,
+    } } };
 };
 /* Infallible, as this returns a primitive. */
 static inline Zicl_Val Zicl_NewBool(bool value) {
-    return (Zicl_Val){ .raw = {
-        .as = { .boolean = value },
-        .interned_string_len = 0,
-        .tag = ZICL_TAG_BOOLEAN
-    } };
+    return (Zicl_Val){ .raw = { .boolean = {
+        .tag = ZICL_TAG_BOOLEAN,
+        .value = value,
+    } } };
 };
 Zicl_RetCode Zicl_GetInt(Zicl_Interp *interp, Zicl_Shim *shim, int *out);
 Zicl_RetCode Zicl_GetLong(Zicl_Interp *interp, Zicl_Shim *shim, long *out);

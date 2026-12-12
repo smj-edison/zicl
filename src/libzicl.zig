@@ -183,11 +183,11 @@ export fn Zicl_NewString(out: *Value, ptr: [*:0]const u8, len: c_int) ReturnCode
 // `strlen` of a literal folds to a compile-time constant, making the common
 // case -- a short rodata literal such as a command name or dict key -- a
 // constant `Zicl_Val` with no call. The inline calls this only when the
-// string exceeds the 65535-byte cap an interned value's u16 length can hold;
+// string exceeds the u32 byte cap an interned value's length can hold;
 // abort loudly rather than truncate, mirroring the `@intCast` panic the
 // constructor used to do.
 export fn Zicl_InternStrTooLong() noreturn {
-    @panic("interned string exceeds 65535 bytes");
+    @panic("interned string exceeds u32 max bytes");
 }
 
 export fn Zicl_String(value: Value) ?[*:0]const u8 {
@@ -846,8 +846,10 @@ export fn Zicl_LoadLibrary(interp: *Interp, path: [*:0]const u8) ReturnCode {
     return ReturnCode.fromErrorUnion(load.loadLibrary(interp, std.mem.span(path)));
 }
 
-export fn Zicl_GetScriptBeingEvaluated(interp: *Interp) Value {
-    return interp.evalFrame().currently_evaluating;
+/// Where the current command came from, or null if it has no location.
+/// Borrowed from the frame: valid only while it remains on the stack.
+export fn Zicl_CurrentEvalFrameSourceInfo(interp: *Interp) ?*const objects.Source {
+    return interp.evalFrame().source_info;
 }
 
 /// The name of the closure currently executing in the current call frame,
@@ -862,10 +864,11 @@ export fn Zicl_CurrentEvalFrameIdx(interp: *Interp) u32 {
     return interp.evalFrameIdx();
 }
 
-// Borrowed from the frame: valid only while that frame remains on the stack.
-export fn Zicl_EvalFrameScript(interp: *Interp, frame: u32) Value {
+/// Where eval frame `frame`'s current command came from, or null if it has no
+/// location. Borrowed from the frame: valid only while it remains on the stack.
+export fn Zicl_EvalFrameSourceInfo(interp: *Interp, frame: u32) ?*const objects.Source {
     assert(frame < interp.eval_frames.items.len);
-    return interp.eval_frames.items[frame].currently_evaluating;
+    return interp.eval_frames.items[frame].source_info;
 }
 
 export fn Zicl_GetResult(interp: *Interp) Value {

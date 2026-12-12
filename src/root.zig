@@ -4,12 +4,20 @@ const Interp = @import("Interp.zig");
 const heap = @import("heap.zig");
 const objects = @import("objects.zig");
 const common = @import("commands/common.zig");
+const leak_check = @import("leak_check.zig");
+const options = @import("options");
 
 pub fn main(init: std.process.Init) !void {
     try heap.initGlobals(init.gpa, init.io, .{ .shared = init.environ_map }, .{});
     defer heap.deinitGlobals();
     try heap.initThread();
     defer heap.deinitThread();
+    // Under trace-mem, prints each leaked object's history once the
+    // interpreter is gone.
+    defer if (options.trace_mem) {
+        heap.freeOomErrorOptionsDict();
+        leak_check.dumpLeaks() catch {};
+    };
     var interp = try Interp.init(.{});
     defer interp.deinit();
     try common.registerCoreCommands(&interp);
@@ -55,13 +63,13 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const filename = first_arg;
             var argv0_name_shim: objects.Shimmerable = .{ .original = try objects.String.newValue("argv0") };
-            defer argv0_name_shim.original.dropReference();
+            defer argv0_name_shim.deinit();
             const argv0_val = try objects.String.newValue(filename);
             defer argv0_val.dropReference();
             try interp.setVariable(&argv0_name_shim, argv0_val);
 
             var argv_name_shim: objects.Shimmerable = .{ .original = try objects.String.newValue("argv") };
-            defer argv_name_shim.original.dropReference();
+            defer argv_name_shim.deinit();
             const argv_items = try init.gpa.alloc(heap.Value, args.len - 2);
             defer init.gpa.free(argv_items);
             for (args[2..], 0..) |arg_ptr, i| {
