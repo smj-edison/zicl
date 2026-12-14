@@ -37,7 +37,7 @@ pub fn errorinfoCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
     const message = args[1];
     const stack_trace = if (args.len == 3) args[2].current() else if (args.len == 2) interp.stack_trace.orEmpty() else unreachable;
 
-    // The stack is a flat list: {name file line args ...} repeated.
+    // The stack is a flat list: {command file line column args ...} repeated.
     var stack_list: Shimmerable = .{ .original = stack_trace.takeReference() };
     defer stack_list.deinit();
     const as_list = try interp.getList(&stack_list);

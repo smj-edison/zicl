@@ -29,7 +29,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .hostname, .usage = "", .min_args = 0, .max_args = 0 },
         .{ .variant = .level, .usage = "?levelNum?", .min_args = 0, .max_args = 1 },
         .{ .variant = .parse, .usage = "parseType buffer", .min_args = 2, .max_args = 2 },
-        .{ .variant = .source, .usage = "script ?fileName lineNo?", .min_args = 1, .max_args = 3 },
+        .{ .variant = .source, .usage = "script ?fileName line column?", .min_args = 1, .max_args = 4 },
         .{ .variant = .stacktrace, .usage = "", .min_args = 0, .max_args = 0 },
         .{ .variant = .type, .usage = "object", .min_args = 1, .max_args = 1 },
     });
@@ -46,24 +46,40 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .source => {
             const script = &args[2];
             if (args.len == 3) {
-                if (script.current().asType(objects.Source)) |info| {
-                    const file_name = info.file_name.orEmpty();
-                    const line_no = objects.Integer.new(info.line_no);
-                    const list = try objects.List.new(&.{ file_name, line_no });
+                if (script.current().asType(objects.Source)) |source| {
+                    const file_name = source.info.file_name.orEmpty();
+                    const line = objects.Integer.new(source.info.line);
+                    const column = objects.Integer.new(source.info.column);
+                    const list = try objects.List.new(&.{ file_name, line, column });
                     interp.setResultOwning(list.asHead().asValue());
                 } else {
-                    const list = try objects.List.new(&.{ heap.interned_empty_string, Value.newInt(1) });
+                    const list = try objects.List.new(&.{ heap.interned_empty_string, Value.newInt(1), Value.newInt(1) });
                     interp.setResultOwning(list.asHead().asValue());
                 }
-            } else {
-                const line_no = try interp.getInteger(&args[4]);
-                const line_no_narrowed = std.math.cast(u32, line_no) orelse return interp.integerOverflowError(i64, line_no);
+            } else if (args.len == 6) {
+                const line = try interp.getInteger(&args[4]);
+                if (line < 1) return interp.setErrorInterned("line number must be >= 1");
+                const line_narrowed = std.math.cast(u32, line) orelse return interp.integerOverflowError(i64, line);
+                const column = try interp.getInteger(&args[5]);
+                if (column < 1) return interp.setErrorInterned("column number must be >= 1");
+                const column_narrowed = std.math.cast(u32, column) orelse return interp.integerOverflowError(i64, column);
+
                 const source = try objects.Source.new(
                     try args[2].current().getString(),
-                    args[3].current().asOptional(),
-                    line_no_narrowed,
+                    .{
+                        .file_name = args[3].current().asOptional(),
+                        .line = line_narrowed,
+                        .column = column_narrowed,
+                    },
                 );
                 interp.setResultOwning(source.asHead().asValue());
+            } else {
+                try interp.setResultFormatted("wrong # args: should be \"{s} {s} {s}\"", .{
+                    try args[0].current().getString(),
+                    try args[1].current().getString(),
+                    Parser.EnumToSubcommand.get(.source).usage,
+                });
+                return error.EvalError;
             }
         },
         .frame => {
@@ -102,13 +118,9 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
             const result_dict = try objects.Dictionary.newWithCapacity(&.{}, 10);
             errdefer result_dict.asHead().dropReference();
             try result_dict.put(heap.InternedString.newValue("type"), heap.InternedString.newValue("source"));
-            if (eval_frame.source_info) |source| {
-                try result_dict.put(heap.InternedString.newValue("line"), objects.Integer.new(source.line_no));
-                try result_dict.put(heap.InternedString.newValue("file"), source.file_name.orEmpty());
-            } else {
-                try result_dict.put(heap.InternedString.newValue("line"), Value.newInt(-1));
-                try result_dict.put(heap.InternedString.newValue("file"), heap.interned_empty_string);
-            }
+            try result_dict.put(heap.InternedString.newValue("line"), objects.Integer.new(eval_frame.source_info.line));
+            try result_dict.put(heap.InternedString.newValue("column"), objects.Integer.new(eval_frame.source_info.column));
+            try result_dict.put(heap.InternedString.newValue("file"), eval_frame.source_info.file_name.orEmpty());
 
             const rel_level = objects.Integer.new(levels_up);
             try result_dict.put(heap.InternedString.newValue("level"), rel_level);
@@ -163,7 +175,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
             const buffer = try args[3].getString();
             if (buffer.len < 1) return interp.setErrorInterned("empty buffer");
 
-            var tokenizer = Tokenizer.init(buffer, 1);
+            var tokenizer = Tokenizer.init(buffer, 1, 1);
             switch (parse_type) {
                 .command => {
                     if (buffer[0] != '[') return interp.setErrorInterned("must start with [");
@@ -249,4 +261,42 @@ fn testInfoLevel(ta: std.mem.Allocator) !void {
 
 test "vm level" {
     try memutil.checkAllocationFailures(.exhaustive, testInfoLevel, .{});
+}
+
+fn testVmSource(ta: std.mem.Allocator) !void {
+    var interp = try common.testStart(ta);
+    defer common.testFinish(&interp);
+
+    // Non-source value reports empty filename and 1:1.
+    try interp.testExpectScriptResult("{} 1 1", "vm source [string cat pl ain]");
+
+    // A script literal carries its column from parsing (`plain` starts at col 12).
+    try interp.testExpectScriptResult("{} 1 12", "vm source {plain}");
+
+    // Explicit fileName, line, column are stored and round-tripped.
+    try interp.testExpectScriptResult("foo.tcl 7 12", "vm source [vm source {hello} foo.tcl 7 12]");
+
+    // Parsed list items inherit offset column numbers from a Source.
+    try interp.testExpectScriptResult("foo.tcl 7 15",
+        \\ set s [vm source {aa bb} foo.tcl 7 12]
+        \\ vm source [lindex $s 1]
+    );
+
+    // Invalid arity and out-of-range line/column numbers.
+    try interp.testExpectScriptError(
+        error.EvalError,
+        "wrong # args: should be \"vm source script ?fileName line column?\"",
+        "vm source {hello} foo.tcl",
+    );
+    try interp.testExpectScriptError(
+        error.EvalError,
+        "wrong # args: should be \"vm source script ?fileName line column?\"",
+        "vm source {hello} foo.tcl 7",
+    );
+    try interp.testExpectScriptError(error.EvalError, "line number must be >= 1", "vm source {hello} foo.tcl 0 1");
+    try interp.testExpectScriptError(error.EvalError, "column number must be >= 1", "vm source {hello} foo.tcl 1 0");
+}
+
+test "vm source" {
+    try memutil.checkAllocationFailures(.exhaustive, testVmSource, .{});
 }

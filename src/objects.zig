@@ -419,17 +419,23 @@ test "object test string" {
 }
 
 pub const Source = extern struct {
-    pub const Info = struct {
+    pub const Info = extern struct {
         file_name: OptionalValue,
-        line_no: u32,
-        column_no: u32,
+        line: u32,
+        column: u32,
+
+        pub const default: Info = .{
+            .file_name = .none,
+            .line = 1,
+            .column = 1,
+        };
 
         /// Borrows `file_name`.
         pub fn duplicate(info: *const Info) Info {
             return .{
                 .file_name = info.file_name.takeReference(),
-                .line_no = info.line_no,
-                .column_no = info.column_no,
+                .line = info.line,
+                .column = info.column,
             };
         }
 
@@ -437,10 +443,21 @@ pub const Source = extern struct {
             info.file_name.dropReference();
             info.* = undefined;
         }
+
+        pub fn makeCrossthread(info: *Info) void {
+            info.file_name.makeCrossthread();
+        }
+
+        pub fn enumerateStruct(ctx: StructIterator, node_info: *const StructIterator.NodeInfo) StructIterator.Error!void {
+            const self: *const Info = @ptrCast(@alignCast(node_info.node));
+            const helper: IterHelper = .{ .ctx = ctx, .info = node_info };
+            try helper.followOptionalValue("file_name", self.file_name);
+            try ctx.addField(u32, node_info, "line", "{}", .{self.line});
+            try ctx.addField(u32, node_info, "column", "{}", .{self.column});
+        }
     };
 
     info: Info,
-    hash: std.atomic.Value(?*u256),
 
     pub fn new(bytes: []const u8, info: Info) !*Source {
         const obj = try String.newObject(bytes);
@@ -448,28 +465,18 @@ pub const Source = extern struct {
         obj.invalidateInternalRep();
         obj.vtable = &vtable;
         const as_source = obj.asType(Source).?;
-        as_source.* = .{
-            .info = .duplicate(info),
-            .hash = .init(null),
-        };
+        as_source.* = .{ .info = info.duplicate() };
 
         return as_source;
     }
 
-    pub fn newFromEscaped(escaped: []const u8, file_name: OptionalValue, line: u32, column: u32) !*Source {
+    pub fn newFromEscaped(escaped: []const u8, info: Info) !*Source {
         const obj = (try String.newFromEscaped(escaped)).asHead();
 
         obj.invalidateInternalRep();
         obj.vtable = &vtable;
         const as_source = obj.asType(Source).?;
-        as_source.* = .{
-            .info = .{
-                .file_name = file_name.takeReference(),
-                .line_no = line,
-                .column_no = column,
-            },
-            .hash = .init(null),
-        };
+        as_source.* = .{ .info = info.duplicate() };
 
         return as_source;
     }
@@ -478,20 +485,16 @@ pub const Source = extern struct {
         return Object.from(Source, self);
     }
 
-    /// Shimmer a value to a Source. The file/line metadata is not derivable from
-    /// the string rep, so a shimmered-in Source starts with an empty location
-    /// (`file_name` absent, `line_no` 0); set them through the mutable view
-    /// afterwards. An existing Source is returned as-is, metadata intact.
+    /// Dummy "shimmer" function, for all the helper functions that expect
+    /// a function called `shimmerFrom`. This just shimmers it to a Source
+    /// with default source info (no file name, and with line and column
+    /// numbers equal to 1).
     pub fn shimmerFrom(det: ?*ErrorDetails, shim: *Shimmerable) !*const Source {
         _ = det;
         if (shim.current().asType(Source)) |existing| return existing;
 
         const as_source = try shim.prepareToShimmer(Source);
-        as_source.* = .{
-            .file_name = .none,
-            .line_no = 0,
-            .hash = .init(null),
-        };
+        as_source.* = .{ .info = .default };
         return as_source;
     }
 
@@ -502,9 +505,7 @@ pub const Source = extern struct {
 
         const cast_src = src.asTypeConst(Source).?;
         new_obj.body.* = .{
-            .file_name = cast_src.file_name.takeReference(),
-            .line_no = cast_src.line_no,
-            .hash = .init(null),
+            .info = cast_src.info.duplicate(),
         };
 
         return new_obj.head;
@@ -512,19 +513,17 @@ pub const Source = extern struct {
 
     fn freeInternalRep(obj: *Object) void {
         const as_source = obj.asType(Source).?;
-        as_source.file_name.dropReference();
-        if (as_source.hash.load(.acquire)) |hash_ptr| heap.global_gpa.destroy(hash_ptr);
+        as_source.info.deinit();
     }
 
     fn makeCrossthread(obj: *Object) void {
-        obj.asType(Source).?.file_name.makeCrossthread();
+        obj.asType(Source).?.info.makeCrossthread();
     }
 
     fn enumerateStruct(obj: *const Object, ctx: StructIterator, info: *const StructIterator.NodeInfo) StructIterator.Error!void {
         const source = obj.asTypeConst(Source).?;
         const helper: IterHelper = .{ .ctx = ctx, .info = info };
-        try helper.followOptionalValue("file_name", source.file_name);
-        if (source.hash.load(.monotonic)) |hash| try ctx.followNode(u256, info, "hash", hash);
+        try helper.follow(Info, "info", &source.info);
     }
 
     pub const vtable: Object.VTable = .zig(@typeName(Source), .{
@@ -1623,16 +1622,11 @@ pub const List = struct {
             return as_list;
         }
 
-        // Try to preserve information about filename / line number.
-        var file_name: OptionalValue = .none;
-        var line_no: u32 = 1;
-        if (shim.current().asType(Source)) |source_info| {
-            line_no = source_info.line_no;
-            file_name = source_info.file_name;
-        }
+        // Try to preserve information about filename / line / column number.
+        const src_info: Source.Info = if (shim.current().asType(Source)) |source| source.info else .default;
 
         const bytes = try shim.current().getString();
-        var parser = Tokenizer.init(bytes, line_no);
+        var parser = Tokenizer.init(bytes, src_info.line, src_info.column);
 
         var new_items: std.ArrayList(Value) = .empty;
         errdefer {
@@ -1648,10 +1642,15 @@ pub const List = struct {
             switch (next_token.tag) {
                 .simple_string, .escaped_string => {
                     const token_value = bytes[next_token.loc.start..next_token.loc.end];
+                    const token_info: Source.Info = .{
+                        .file_name = src_info.file_name,
+                        .line = next_token.loc.line,
+                        .column = next_token.loc.column,
+                    };
                     const source = if (next_token.tag == .escaped_string)
-                        try Source.newFromEscaped(token_value, file_name, next_token.loc.line_no)
+                        try Source.newFromEscaped(token_value, token_info)
                     else
-                        try Source.new(token_value, file_name, next_token.loc.line_no);
+                        try Source.new(token_value, token_info);
                     errdefer source.asHead().dropReference();
 
                     try new_items.append(heap.global_gpa, source.asHead().asValue());

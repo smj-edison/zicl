@@ -1226,8 +1226,8 @@ fn invokeCustomCodec(
     defer command.deinit();
 
     const is_method = switch (command) {
-        .closure => |closure| closure.closure.content.is_method,
-        .letrec => |letrec| letrec.closure.closure.content.is_method,
+        .closure => |closure| closure.content.is_method,
+        .letrec => |letrec| letrec.closure.content.is_method,
         .command => false,
     };
 
@@ -3108,26 +3108,7 @@ fn resetFuzzIterationState(ctx: *BinaryFuzzContext) void {
     ctx.interp.pending_error_code.swapWithNone();
     ctx.interp.pending_error_during.swapWithNone();
 
-    if (ctx.interp.parsed_scripts.first != null) {
-        var scripts = ctx.interp.parsed_scripts.valueIterator();
-        while (scripts.next()) |script| script.*.asHead().dropReference();
-        ctx.interp.parsed_scripts.clearRetainingCapacity();
-    }
-    if (ctx.interp.parsed_exprs.first != null) {
-        var exprs = ctx.interp.parsed_exprs.valueIterator();
-        while (exprs.next()) |expr| expr.*.asHead().dropReference();
-        ctx.interp.parsed_exprs.clearRetainingCapacity();
-    }
-    if (ctx.interp.parsed_closures.first != null) {
-        var closures = ctx.interp.parsed_closures.valueIterator();
-        while (closures.next()) |closure| closure.*.asHead().deinit();
-        ctx.interp.parsed_closures.clearRetainingCapacity();
-    }
-    if (ctx.interp.parsed_substs.first != null) {
-        var substs = ctx.interp.parsed_substs.valueIterator();
-        while (substs.next()) |subst| subst.*.asHead().dropReference();
-        ctx.interp.parsed_substs.clearRetainingCapacity();
-    }
+    ctx.interp.clearCachesRetainingCapacity();
 
     heap.local_arena_instance.restore(ctx.baseline_arena);
     if (@import("options").trace_mem) @import("../leak_check.zig").deinit();

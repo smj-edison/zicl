@@ -1692,34 +1692,10 @@ pub const Object = extern struct {
         const bytes = try obj.getString();
 
         switch (obj.getStringDetails()) {
-            .special => |special| {
-                const hash = try special.getHash();
-                if (obj.asType(objects.Source) == null) return hash;
-                // It was a Source object, so we need to fall through to the
-                // later code which sets the hash on Source as well.
-            },
+            .special => |special| return try special.getHash(),
             .none => unreachable, // `getString` above just produced one.
-            .normal => {
-                // Fall through.
-            },
+            .normal => return hashutil.hashBytes(bytes),
         }
-
-        if (obj.asType(objects.Source)) |source| {
-            if (source.hash.load(.monotonic)) |hash| {
-                return hash.*;
-            } else {
-                const hash = hashutil.hashBytes(bytes);
-                const hash_ptr = try global_gpa.create(u256);
-                hash_ptr.* = hash;
-                if (source.hash.cmpxchgStrong(null, hash_ptr, .release, .acquire)) |other_set| {
-                    global_gpa.destroy(hash_ptr);
-                    return other_set.?.*;
-                }
-                return hash;
-            }
-        }
-
-        return hashutil.hashBytes(bytes);
     }
 
     pub fn getHashRegistering(obj: *Object) !u256 {
@@ -1731,12 +1707,6 @@ pub const Object = extern struct {
     /// Whether `getHashNoRegister` can return the object's hash without
     /// allocating (e.g. potentially returning OOM).
     pub fn hashIsCached(obj: *const Object) bool {
-        if (obj.asTypeConst(objects.Source)) |source| {
-            if (source.hash.load(.monotonic) == null) return false;
-            // Note that if the source has a hash, we also need to make sure
-            // that if it is a `SpecialString`, it also has a cached hash.
-        }
-
         switch (obj.getStringDetails()) {
             .none => return false,
             .special => |special| return special.hash.load(.monotonic) != null,
@@ -1900,32 +1870,6 @@ fn testDuplicateObject(ta: std.mem.Allocator) !void {
 
 test "object duplicate" {
     try testing.checkAllAllocationFailures(testing.allocator, testDuplicateObject, .{});
-}
-
-fn testSpecialSourceHash(ta: std.mem.Allocator) !void {
-    try testStart(ta, null);
-    defer testFinish();
-
-    // Over `considered_large_string` bytes, so the string rep is stored as a
-    // `SpecialString` and both it and `Source.hash` have a slot to fill. A
-    // `Source` is the only type where the two coexist, so it is the only place
-    // they can disagree.
-    const script = memutil.repeat("set x 1\n", considered_large_string);
-    const source = try objects.Source.new(&script, .none, 1);
-    defer source.asHead().dropReference();
-
-    const hash = try source.asHead().getHashRegistering();
-
-    // Both slots filled, and filled with the same hash. Registering leaves the
-    // object frozen, so `release` below can only unregister without allocating
-    // if this holds.
-    try testing.expect(source.asHead().hashIsCached());
-    try testing.expectEqual(hash, source.hash.load(.monotonic).?.*);
-    try testing.expectEqual(hash, try source.asHead().getStringDetails().asSpecial().?.getHash());
-}
-
-test "source with a special string hashes both slots" {
-    try testing.checkAllAllocationFailures(testing.allocator, testSpecialSourceHash, .{});
 }
 
 fn testScanStringForHashRefs(ta: std.mem.Allocator) !void {

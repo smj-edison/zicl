@@ -684,16 +684,20 @@ export fn Zicl_AsSource(value: Value) ?*const objects.Source {
 
 export fn Zicl_AsSourceMut(value: Value) ?*objects.Source {
     var det: ErrorDetails = undefined;
-    return value.asMutableInPlace(objects.Source, &det) catch |err| switch (err) {
+    const source = value.asMutableInPlace(objects.Source, &det) catch |err| switch (err) {
         error.OutOfMemory => return null,
-    };
+    } orelse return null;
+    source.asHead().cache_id = .unassigned;
+    return source;
 }
 
 export fn Zicl_DupAsSource(value: Value) ?*objects.Source {
     var det: ErrorDetails = undefined;
-    return value.duplicateAsType(objects.Source, &det) catch |err| switch (err) {
+    const source = value.duplicateAsType(objects.Source, &det) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
+    source.asHead().cache_id = .unassigned;
+    return source;
 }
 
 export fn Zicl_BoxSource(source: *objects.Source) Value {
@@ -711,16 +715,16 @@ export fn Zicl_RefSource(source: *objects.Source) *objects.Source {
 
 export fn Zicl_SourceGetFilename(source: Value) ?[*:0]const u8 {
     const as_source = source.asType(objects.Source) orelse return null;
-    const file_name = as_source.file_name.asValue() orelse return null;
+    const file_name = as_source.info.file_name.asValue() orelse return null;
     return file_name.getString() catch return null;
 }
 
 export fn Zicl_SourceGetLine(source: Value) c_int {
     const as_source = source.asType(objects.Source) orelse return -1;
-    return @intCast(as_source.line_no);
+    return @intCast(as_source.info.line);
 }
 
-export fn Zicl_AttachSource(value: *Value, filename: [*:0]const u8, line_no: c_int) ReturnCode {
+export fn Zicl_AttachSource(value: *Value, filename: [*:0]const u8, line: c_int) ReturnCode {
     const bytes = value.getString() catch return .oom;
 
     const file_name = objects.String.newValue(std.mem.span(filename)) catch return .oom;
@@ -728,7 +732,11 @@ export fn Zicl_AttachSource(value: *Value, filename: [*:0]const u8, line_no: c_i
     // to drop either way.
     defer file_name.dropReference();
 
-    const source = objects.Source.new(bytes, file_name.asOptional(), @intCast(line_no)) catch return .oom;
+    const source = objects.Source.new(bytes, .{
+        .file_name = file_name.asOptional(),
+        .line = @intCast(line),
+        .column = 1,
+    }) catch return .oom;
     value.swap(source.asHead().asValue());
     return .ok;
 }
@@ -775,26 +783,19 @@ export fn Zicl_EvalFile(interp: *Interp, filename: [*:0]const u8) ReturnCode {
     return ReturnCode.fromErrorUnion(interp.evalFile(std.mem.span(filename)));
 }
 
-const ClosureHandle = Interp.ClosureAndCacheKey;
-export fn Zicl_GetClosure(interp: *Interp, closure_value: Value, out: *?*ClosureHandle) ReturnCode {
+export fn Zicl_GetClosure(interp: *Interp, closure_value: Value, out: *?*evaltypes.Closure) ReturnCode {
     out.* = null;
-    // `getClosure` returns the closure already borrowed for us.
-    const closure_and_key = interp.getClosure(closure_value, false) catch |err| return ReturnCode.fromError(err);
-
-    const handle = heap.global_gpa.create(ClosureHandle) catch {
-        closure_and_key.closure.asHead().dropReference();
-        return .oom;
-    };
-    handle.* = closure_and_key;
-
-    out.* = handle;
+    var shim: Shimmerable = .{ .original = closure_value };
+    defer shim.discardChanges();
+    // `getClosure` returns the closure already referenced for us.
+    const closure = interp.getClosure(&shim, false) catch |err| return ReturnCode.fromError(err);
+    out.* = closure;
     return .ok;
 }
 
 /// Release a handle obtained from Zicl_GetClosure.
-export fn Zicl_DropClosure(closure: *ClosureHandle) void {
-    closure.closure.asHead().dropReference();
-    heap.global_gpa.destroy(closure);
+export fn Zicl_DropClosure(closure: *evaltypes.Closure) void {
+    closure.asHead().dropReference();
 }
 
 /// Call `closure` the same way the interpreter calls a closure it resolved
@@ -804,7 +805,7 @@ export fn Zicl_DropClosure(closure: *ClosureHandle) void {
 /// interpreter; read it with Zicl_GetResult.
 export fn Zicl_CallClosure(
     interp: *Interp,
-    closure: *ClosureHandle,
+    closure: *evaltypes.Closure,
     argc: c_int,
     argv: [*]Shimmerable,
 ) ReturnCode {
@@ -813,7 +814,7 @@ export fn Zicl_CallClosure(
     // but we have to do it manually here.
     interp.stack_trace.swapWithNone();
     // Use the higher level `invokeCommand` so tailcalls are handled.
-    const command_variant: Interp.CommandVariant = .{ .closure = closure.* };
+    const command_variant: Interp.CommandVariant = .{ .closure = closure };
     return ReturnCode.fromErrorUnion(interp.invokeCommand(&command_variant, args, null));
 }
 
@@ -821,19 +822,19 @@ export fn Zicl_CallClosure(
 /// `closure` is alive; borrow it yourself to keep it longer). Pass it to
 /// Zicl_AsSource / Zicl_SourceGetFilename / Zicl_SourceGetLine to read its
 /// file/line info, if any was attached.
-export fn Zicl_ClosureGetBody(closure: *const ClosureHandle) Value {
-    return closure.closure.content.body;
+export fn Zicl_ClosureGetBody(closure: *const evaltypes.Closure) Value {
+    return closure.content.body;
 }
 
 /// The closure's captured lexical scope, borrowed from `closure` (valid only
 /// while `closure` is alive), or null if it has none. Look up a name in it
 /// with Zicl_ShimDictGet, which follows ~parent links, so this reaches
 /// variables from enclosing scopes too, not just this closure's own.
-export fn Zicl_ClosureGetScope(closure: *const ClosureHandle) ?*Dictionary {
-    return closure.closure.content.scope;
+export fn Zicl_ClosureGetScope(closure: *const evaltypes.Closure) ?*Dictionary {
+    return closure.content.scope;
 }
 
-/// The current error's call stack, as a flat list of {name file line args}
+/// The current error's call stack, as a flat list of {command file line column args}
 /// groups repeated once per frame (innermost first), or an empty list if
 /// there is none. Unlike Zicl_MakeErrorMessage, this doesn't consume or
 /// reformat the interpreter's result -- it's a separate, structured read of
@@ -848,8 +849,8 @@ export fn Zicl_LoadLibrary(interp: *Interp, path: [*:0]const u8) ReturnCode {
 
 /// Where the current command came from, or null if it has no location.
 /// Borrowed from the frame: valid only while it remains on the stack.
-export fn Zicl_CurrentEvalFrameSourceInfo(interp: *Interp) ?*const objects.Source {
-    return interp.evalFrame().source_info;
+export fn Zicl_CurrentEvalFrameSourceInfo(interp: *Interp) ?*const objects.Source.Info {
+    return if (interp.evalFrame().source_info) |*info| info else null;
 }
 
 /// The name of the closure currently executing in the current call frame,
@@ -866,9 +867,9 @@ export fn Zicl_CurrentEvalFrameIdx(interp: *Interp) u32 {
 
 /// Where eval frame `frame`'s current command came from, or null if it has no
 /// location. Borrowed from the frame: valid only while it remains on the stack.
-export fn Zicl_EvalFrameSourceInfo(interp: *Interp, frame: u32) ?*const objects.Source {
+export fn Zicl_EvalFrameSourceInfo(interp: *Interp, frame: u32) ?*const objects.Source.Info {
     assert(frame < interp.eval_frames.items.len);
-    return interp.eval_frames.items[frame].source_info;
+    return if (interp.eval_frames.items[frame].source_info) |*info| info else null;
 }
 
 export fn Zicl_GetResult(interp: *Interp) Value {
@@ -925,7 +926,7 @@ export fn Zicl_SetVariableString(interp: *Interp, name: [*:0]const u8, value: Va
 }
 
 export fn Zicl_MakeErrorMessage(interp: *Interp) ReturnCode {
-    // The stack is a flat list: {name file line args ...} repeated.
+    // The stack is a flat list: {command file line column args ...} repeated.
     var stack_shim: Shimmerable = .{ .original = interp.stack_trace.orEmpty().takeReference() };
     defer stack_shim.deinit();
     const as_list = interp.getList(&stack_shim) catch |err| return ReturnCode.fromError(err);

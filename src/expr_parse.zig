@@ -367,8 +367,7 @@ pub const Parser = struct {
                 const loc = p.tokenLoc(p.nextToken());
                 const source = (try objects.Source.new(
                     p.source[loc.start..loc.end],
-                    p.source_file_name,
-                    loc.line_no,
+                    .{ .file_name = p.source_file_name, .line = loc.line, .column = loc.column },
                 )).asHead().asValue();
                 errdefer source.dropReference();
 
@@ -381,8 +380,7 @@ pub const Parser = struct {
                 const loc = p.tokenLoc(p.nextToken());
                 const source = (try objects.Source.newFromEscaped(
                     p.source[loc.start..loc.end],
-                    p.source_file_name,
-                    loc.line_no,
+                    .{ .file_name = p.source_file_name, .line = loc.line, .column = loc.column },
                 )).asHead().asValue();
                 errdefer source.dropReference();
 
@@ -395,8 +393,7 @@ pub const Parser = struct {
                 const loc = p.tokenLoc(p.nextToken());
                 const source = (try objects.Source.new(
                     p.source[loc.start..loc.end],
-                    p.source_file_name,
-                    loc.line_no,
+                    .{ .file_name = p.source_file_name, .line = loc.line, .column = loc.column },
                 )).asHead().asValue();
                 errdefer source.dropReference();
 
@@ -409,8 +406,7 @@ pub const Parser = struct {
                 const loc = p.tokenLoc(p.nextToken());
                 const command_obj = (try objects.Source.new(
                     p.source[loc.start..loc.end],
-                    p.source_file_name,
-                    loc.line_no,
+                    .{ .file_name = p.source_file_name, .line = loc.line, .column = loc.column },
                 )).asHead();
                 errdefer command_obj.dropReference();
 
@@ -629,7 +625,8 @@ pub const Parser = struct {
                 break :blk p.tokenLoc(parse_error.token);
             } else {
                 break :blk .{
-                    .line_no = if (p.tokens.len > 0) p.tokens.get(p.tokens.len - 1).loc.line_no else 1,
+                    .line = if (p.tokens.len > 0) p.tokens.get(p.tokens.len - 1).loc.line else 1,
+                    .column = if (p.tokens.len > 0) p.tokens.get(p.tokens.len - 1).loc.column else 1,
                     .start = @intCast(p.source.len),
                     .end = @intCast(p.source.len),
                 };
@@ -671,10 +668,10 @@ pub const Parser = struct {
         }
         try w.writeAll("\n");
 
-        try w.splatByteAll(' ', std.fmt.count("{}", .{token_loc.line_no}));
+        try w.splatByteAll(' ', std.fmt.count("{}", .{token_loc.line}));
         try w.writeAll(" |\n");
-        try w.print("{} | {s}\n", .{ token_loc.line_no, p.source[line_range.start..line_range.end] });
-        try w.splatByteAll(' ', std.fmt.count("{}", .{token_loc.line_no}));
+        try w.print("{} | {s}\n", .{ token_loc.line, p.source[line_range.start..line_range.end] });
+        try w.splatByteAll(' ', std.fmt.count("{}", .{token_loc.line}));
         try w.writeAll(" | ");
         const line_offset = token_loc.start - line_range.start;
         try w.splatByteAll(' ', line_offset);
@@ -977,7 +974,7 @@ fn testExprParseError(ta: std.mem.Allocator, expr: []const u8, expected_error: P
 }
 
 fn tokenize(gpa: std.mem.Allocator, expr: []const u8) !std.MultiArrayList(Token) {
-    var tokenizer = Tokenizer.init(expr, 1);
+    var tokenizer = Tokenizer.init(expr, 1, 1);
     var tokens = std.MultiArrayList(Token).empty;
     while (true) {
         const token = try tokenizer.nextExpressionToken();

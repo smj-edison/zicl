@@ -611,7 +611,7 @@ int main(void) {
 
         Zicl_Source *ms = Zicl_AsSourceMut(s);
         CHECK(ms != NULL);  /* in place: no copy */
-        ms->line_no = 20;   /* line_no is a plain uint32; safe to write directly */
+        ms->line = 20;   /* line is a plain uint32; safe to write directly */
         CHECK(Zicl_SourceGetLine(s) == 20);
         Zicl_DropRef(s);
     }
@@ -625,8 +625,9 @@ int main(void) {
 
         Zicl_Source *ms = Zicl_AsSourceMut(s);
         CHECK(ms != NULL);  /* shimmered to a Source in place, no copy */
-        CHECK(Zicl_SourceGetLine(s) == 0);  /* empty location to start */
-        ms->line_no = 42;
+        CHECK(Zicl_SourceGetLine(s) == 1);  /* default 1:1 location to start */
+        CHECK(ms->column == 1);
+        ms->line = 42;
         CHECK(Zicl_SourceGetLine(s) == 42);
         /* The string rep is preserved through the shimmer. */
         int len = -1;
@@ -646,7 +647,7 @@ int main(void) {
         CHECK(ms == NULL);  /* shared: must dup */
         ms = Zicl_DupAsSource(shared);
         CHECK(ms != NULL);
-        ms->line_no = 99;
+        ms->line = 99;
         CHECK(Zicl_SourceGetLine(shared) == 1);  /* original untouched */
 
         /* A Source carries no lookup state, so the generic swap is the commit
@@ -713,7 +714,7 @@ int main(void) {
         CHECK(body != NULL && blen > 0);
         CHECK(Zicl_AsSource(Zicl_ClosureGetBody(closure)) != NULL);
         CHECK(Zicl_SourceGetFilename(Zicl_ClosureGetBody(closure)) == NULL);
-        CHECK(Zicl_SourceGetLine(Zicl_ClosureGetBody(closure)) >= 0);
+        CHECK(Zicl_SourceGetLine(Zicl_ClosureGetBody(closure)) >= 1);
 
         Zicl_Shim argv[3] = {
             Zicl_NewShim(closure_value),  /* name slot, unused */

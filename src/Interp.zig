@@ -93,7 +93,29 @@ stop_executing: std.atomic.Value(bool),
 /// including this call frame.
 call_frame_fence: u32 = 0,
 
+/// Single unified LRU cache for parsed scripts, expressions, and substitutions.
+/// Keyed by `(Value.CacheKey, Evaluable.Kind, extra)`.
+eval_cache: EvalCache,
+
 prng: std.Random.DefaultPrng,
+
+pub const EvalCacheKey = packed struct(u128) {
+    value: Value.CacheKey,
+    kind: evaltypes.Evaluable.Kind,
+    /// Kind-specific options (e.g. `Tokenizer.SubstFlags`, or future regex compile opts).
+    extra: u32 = 0,
+    _pad: u16 = 0,
+
+    pub fn compute(value: Value, kind: evaltypes.Evaluable.Kind) EvalCacheKey {
+        return .{ .value = value.getCacheKey(), .kind = kind };
+    }
+
+    pub fn computeWithExtra(value: Value, kind: evaltypes.Evaluable.Kind, extra: u32) EvalCacheKey {
+        return .{ .value = value.getCacheKey(), .kind = kind, .extra = extra };
+    }
+};
+
+pub const EvalCache = memutil.LruCache(EvalCacheKey, *evaltypes.Evaluable, std.hash_map.AutoContext(EvalCacheKey));
 
 pub const CommandHashTable = std.StringArrayHashMapUnmanaged(evaltypes.NativeCommand);
 
@@ -220,13 +242,13 @@ pub fn callClosure(
     interp: *Interp,
     closure: *Closure.Content,
     letrec_scope: ?*Dictionary,
-    cache_key: u256,
     args: []const Shimmerable,
     updated_self: ?*OptionalValue,
 ) InternalEvalError!void {
     const arg_count = args.len - 1; // - 1 to skip command name as first argument.
 
-    const is_method = closure.is_method;
+    const is_method = updated_self != null;
+    assert(is_method == closure.is_method);
 
     // Check arity.
     const too_few_arguments: bool = arg_count < closure.required_arity;
@@ -300,7 +322,7 @@ pub fn callClosure(
     // ```
     //
     // Here the `if` body is its own evaluation, so `f` would answer 99.
-    interp.evalValueInFrame(call_frame_idx, closure.body, cache_key) catch |err| switch (err) {
+    interp.evalInFrame(call_frame_idx, closure.body) catch |err| switch (err) {
         error.PropagateResult => {
             interp.return_propagate.left_to_go -= 1;
             if (interp.return_propagate.left_to_go > 0) return error.PropagateResult;
@@ -310,14 +332,13 @@ pub fn callClosure(
         else => return err,
     };
 
-    // When called as a method, hand back `self` so the caller can write it
-    // back. A caller that ignores it, like [apply], still gets the error if
-    // `self` was removed.
+    // When called as a method, hand back `self` so the caller can write it back.
+
     if (is_method) {
         var self_var_name: Shimmerable = .{ .original = arg_names[0] };
         defer self_var_name.discardChanges(); // TODO PERF don't discard, write back.
         if (vartypes.getVariableTakingRefOrError(interp, null, call_frame_idx, &self_var_name)) |new_self| {
-            if (updated_self) |out| out.swap(new_self) else new_self.dropReference();
+            updated_self.?.swap(new_self);
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadVariableName => {
@@ -447,35 +468,38 @@ pub fn setEmptyResult(interp: *Interp) void {
 }
 
 pub fn makeErrorMessage(error_mesage: Value, stack_trace: *const List) !Value {
-    if (stack_trace.items.len == 0 or @mod(stack_trace.items.len, 4) != 0) return error.WrongSize;
+    if (stack_trace.items.len == 0 or @mod(stack_trace.items.len, 5) != 0) return error.WrongSize;
 
     var buf = std.ArrayList(u8).empty;
 
     const first_file = stack_trace.items[1];
     const first_line = stack_trace.items[2];
+    const first_column = stack_trace.items[3];
 
-    try buf.print(heap.global_gpa, "{s}:{s}: Error: {s}\n", .{
+    try buf.print(heap.global_gpa, "{s}:{s}:{s}: Error: {s}\n", .{
         try first_file.getString(),
         try first_line.getString(),
+        try first_column.getString(),
         try error_mesage.getString(),
     });
     try buf.print(heap.global_gpa, "Traceback:\n", .{});
 
-    if (stack_trace.items.len <= 4) {
+    if (stack_trace.items.len <= 5) {
         // Stack trace only had one entry, so there's no point in printing the traceback.
         return try String.newValue(buf.items);
     }
 
-    // Stack trace is a flat list of {command file line args} repeated per frame.
+    // Stack trace is a flat list of {command file line column args} repeated per frame.
     var i: u32 = 0;
-    while (i < stack_trace.items.len) : (i += 4) {
+    while (i < stack_trace.items.len) : (i += 5) {
         const fn_name = try stack_trace.items[i].getString();
         const file = try stack_trace.items[i + 1].getString();
         const line = try stack_trace.items[i + 2].getString();
-        const args = try stack_trace.items[i + 3].getString();
+        const column = try stack_trace.items[i + 3].getString();
+        const args = try stack_trace.items[i + 4].getString();
 
         if (file.len > 0) {
-            try buf.print(heap.global_gpa, "  File \"{s}\", line {s}", .{ file, line });
+            try buf.print(heap.global_gpa, "  File \"{s}\", line {s}, column {s}", .{ file, line, column });
         }
 
         if (fn_name.len > 0) {
@@ -538,7 +562,6 @@ const CallFrame = struct {
     /// Signature of the closure that is being called. Note this is more than
     /// a normal closure signature, since this also includes `letrec_scope`.
     signature: struct {
-        closure_id: evaltypes.ClosureId,
         /// Used during stack trace reporting, so we can say what closure was executed.
         name: OptionalValue,
         letrec_scope: ?*objects.Dictionary,
@@ -683,15 +706,10 @@ pub const EvalFrame = struct {
     /// Arguments of the command currently being dispatched in this eval frame.
     /// Const, so nothing can shimmer the caller's arguments through the frame.
     args: []const Shimmerable,
-    /// The line number of the command currently being dispatched, within
-    /// the script being evaluated (note that this is relative, since that's
-    /// how parsed scripts are stored). Combine with `source_info.line_no`
-    /// to recover the absolute line at error-reporting time.
-    current_line: u32,
-    /// Guaranteed to be alive as long as the frame is alive. This is
-    /// the source info of the currently evaluating script, which may
-    /// come from a list's item, or from a normal source object.
-    source_info: ?*const objects.Source.Info,
+    /// Location of the command currently being dispatched. `file_name` is
+    /// borrowed from the script/list being evaluated and must stay alive for
+    /// the lifetime of this frame.
+    source_info: objects.Source.Info,
 };
 
 pub fn evalFrameIdx(interp: *Interp) u32 {
@@ -740,7 +758,6 @@ fn pushCallFrame(
         .args = args,
         .call_epoch = interp.nextCallEpoch(),
         .signature = .{
-            .closure_id = signature.closure_id,
             .name = signature.name.takeReference(),
             .scope = signature.scope,
             .letrec_scope = letrec_scope,
@@ -755,11 +772,10 @@ fn pushCallFrame(
     return new_call_frame_idx;
 }
 
-fn pushEvalFrame(interp: *Interp, call_frame: u32, source_info: ?*const objects.Source.Info) !u32 {
+fn pushEvalFrame(interp: *Interp, call_frame: u32, source_info: objects.Source.Info) !u32 {
     try interp.eval_frames.append(heap.global_gpa, .{
         .call_frame = call_frame,
         .args = &.{},
-        .current_line = 0,
         .source_info = source_info,
     });
     return interp.evalFrameIdx();
@@ -784,7 +800,7 @@ fn substituteOneToken(interp: *Interp, tag: Tokenizer.Token.Tag, value: Value) !
             return try interp.evalExpression(value);
         },
         .command_subst => {
-            try interp.evalValueInFrame(interp.callFrameIdx(), value, null);
+            try interp.evalInFrame(interp.callFrameIdx(), value);
             return interp.result.takeReference();
         },
         else => {
@@ -842,6 +858,61 @@ fn interpolateTokens(
     return (try String.newOwning(new_bytes)).asHead().asValue();
 }
 
+pub fn getScript(interp: *Interp, value: Value) !*ParsedScript {
+    const key: EvalCacheKey = .compute(value, .script);
+    if (interp.eval_cache.get(key)) |cached| {
+        return cached.takeReference().asType(ParsedScript).?;
+    }
+    var det: ErrorDetails = undefined;
+    const new_script = try interp.wrapError(&det, ParsedScript.parse(&det, value));
+    const head = new_script.asHead();
+    if (interp.eval_cache.put(key, head)) |ejected| ejected.dropReference();
+    _ = head.takeReference();
+    return new_script;
+}
+
+pub fn getSubstitution(interp: *Interp, value: Value, flags: Tokenizer.SubstFlags) !*Substitution {
+    const key: EvalCacheKey = .computeWithExtra(value, .subst, @as(u3, @bitCast(flags)));
+    if (interp.eval_cache.get(key)) |cached| {
+        return cached.takeReference().asType(Substitution).?;
+    }
+    var det: ErrorDetails = undefined;
+    const new_subst = try interp.wrapError(&det, Substitution.parse(&det, value, flags));
+    const head = new_subst.asHead();
+    if (interp.eval_cache.put(key, head)) |ejected| ejected.dropReference();
+    _ = head.takeReference();
+    return new_subst;
+}
+
+pub fn getExpression(interp: *Interp, value: Value) !*Expression {
+    const key: EvalCacheKey = .compute(value, .expr);
+    if (interp.eval_cache.get(key)) |cached| {
+        return cached.takeReference().asType(Expression).?;
+    }
+    var det: ErrorDetails = undefined;
+    const new_expr = try interp.wrapError(&det, Expression.parse(&det, value));
+    const head = new_expr.asHead();
+    if (interp.eval_cache.put(key, head)) |ejected| ejected.dropReference();
+    _ = head.takeReference();
+    return new_expr;
+}
+
+/// Shimmers `shim` to a `Closure` and returns it referenced. The caller owns
+/// the reference and must drop it (directly, or via `CommandVariant.deinit()`).
+pub fn getClosure(interp: *Interp, shim: *Shimmerable, can_be_method: bool) !*Closure {
+    var det: ErrorDetails = undefined;
+    const closure = try interp.wrapError(&det, Closure.shimmerFrom(&det, shim));
+
+    if (!can_be_method and closure.content.is_method) {
+        interp.setResultOwning(heap.InternedString.newValue("method cannot be invoked as function"));
+        return error.EvalError;
+    }
+
+    const mut_closure = shim.current().asType(Closure).?;
+    mut_closure.asHead().incrRefCount();
+    return mut_closure;
+}
+
 pub const CommandVariant = union(enum) {
     closure: *Closure,
     command: *const evaltypes.NativeCommand,
@@ -871,23 +942,24 @@ pub fn getCommandFromValue(interp: *Interp, shim: *Shimmerable, can_be_method: b
         if (cached_fn.command_epoch == interp.global_procedure_epoch) {
             return .{ .command = cached_fn.command };
         }
-    } else if (shim.current().asType(Closure)) |closure| {
-        closure.asHead().incrRefCount();
+    } else if (shim.current().asType(Closure)) |_| {
+        // Get the closure again via `getClosure` so it handles the
+        // `can_be_method` path correctly.
+        const closure = try interp.getClosure(shim, can_be_method);
         return .{ .closure = closure };
     } else if (shim.current().asType(Letrec)) |letrec| {
-        const closure = try letrec.scope.getNoFollow(letrec.selected) orelse {
+        const closure_value = try letrec.scope.getNoFollow(letrec.selected) orelse {
             try interp.setResultFormatted("\"{s}\" does not exist in letrec scope", .{try letrec.selected.getString()});
             return error.CommandNotFound;
         };
-        var closure_shim: Shimmerable = .{ .original = closure };
+        var closure_shim: Shimmerable = .{ .original = closure_value };
         defer closure_shim.discardChanges();
-        const as_closure = try interp.wrapError(&det, Closure.shimmerFrom(&det, shim, can_be_method));
+        const as_closure = try interp.getClosure(&closure_shim, can_be_method);
 
         letrec.scope.asHead().incrRefCount();
-        @constCast(as_closure).asHead().incrRefCount();
         return .{ .letrec = .{
             .scope = letrec.scope,
-            .closure = @constCast(as_closure),
+            .closure = as_closure,
         } };
     }
 
@@ -924,7 +996,9 @@ pub fn getCommandFromValue(interp: *Interp, shim: *Shimmerable, can_be_method: b
             try interp.setResultFormatted("\"{s}\" does not exist in letrec scope", .{try letrec.selected.getString()});
             return error.CommandNotFound;
         };
-        const closure = try interp.getClosure(closure_value, can_be_method);
+        var closure_shim: Shimmerable = .{ .original = closure_value };
+        defer closure_shim.discardChanges();
+        const closure = try interp.getClosure(&closure_shim, can_be_method);
 
         letrec.scope.asHead().incrRefCount();
         return .{ .letrec = .{
@@ -932,7 +1006,7 @@ pub fn getCommandFromValue(interp: *Interp, shim: *Shimmerable, can_be_method: b
             .closure = closure,
         } };
     } else {
-        const closure = try interp.getClosure(shim.current(), can_be_method);
+        const closure = try interp.getClosure(shim, can_be_method);
         return .{ .closure = closure };
     }
 }
@@ -1033,11 +1107,11 @@ pub fn invokeCommand(
                 .command => |command| {
                     break :blk interp.callNative(command, current_args);
                 },
-                .closure => |*closure| {
-                    break :blk interp.callClosure(closure.closure.content, null, closure.cache_key, current_args, updated_self);
+                .closure => |closure| {
+                    break :blk interp.callClosure(closure.content, null, current_args, updated_self);
                 },
                 .letrec => |letrec| {
-                    break :blk interp.callClosure(letrec.closure.closure.content, letrec.scope, letrec.closure.cache_key, current_args, updated_self);
+                    break :blk interp.callClosure(letrec.closure.content, letrec.scope, current_args, updated_self);
                 },
             }
         };
@@ -1079,26 +1153,11 @@ pub fn invokeCommand(
     }
 }
 
-pub fn getExpression(interp: *Interp, value: Value, cache_key: u256) !*Expression {
-    if (interp.parsed_exprs.get(cache_key)) |parsed| {
-        return parsed;
-    } else {
-        var det: objects.ErrorDetails = undefined;
-        const new_expr = try interp.wrapError(&det, Expression.shimmerFrom(&det, value));
-        if (interp.parsed_exprs.put(cache_key, new_expr)) |ejected| ejected.asHead().dropReference();
-
-        return new_expr;
-    }
-}
-
 pub fn evalExpression(interp: *Interp, value: Value) !Value {
     if (interp.stop_executing.load(.monotonic)) return error.Exit;
 
-    // Combine the signature's cache id with the expression's content hash, so
-    // identical expressions at different call sites get their own cached
-    // variable lookups.
-    const cache_key = try parseCacheKey(interp.callFrame().signature.closure_id, value);
-    const expr: *Expression = try interp.getExpression(value, cache_key);
+    const expr = try interp.getExpression(value);
+    defer expr.asHead().dropReference();
 
     return narrowToEvalError(Expression.evalNode(interp, expr.parsed.nodes, expr.parsed.root_node));
 }
@@ -1123,17 +1182,12 @@ pub fn getBoolFromExpression(interp: *Interp, value: Value) !bool {
 }
 
 pub fn evalSubstitution(interp: *Interp, value: Value, flags: Tokenizer.SubstFlags) !Value {
-    // Combine the signature's cache id with the expression's content hash, so
-    // identical expressions at different call sites get their own cached
-    // variable lookups.
-    var cache_key = try parseCacheKey(interp.callFrame().signature.closure_id, value);
-    // Also make sure to include the flags in the cache id.
-    cache_key ^= @as(u256, @as(u3, @bitCast(flags))) << @bitSizeOf(@TypeOf(interp.callFrame().signature.closure_id));
+    const subst = try interp.getSubstitution(value, flags);
+    defer subst.asHead().dropReference();
 
-    const subst: *Substitution = try interp.getSubstitution(value, cache_key, flags);
-    assert(subst.flags == flags); // Integrity check.
-
-    return try interp.interpolateTokens(subst.tags, subst.values, 0, @intCast(subst.tags.len));
+    const tags = subst.tokens.items(.tag);
+    const values = subst.tokens.items(.value);
+    return try interp.interpolateTokens(tags, values, 0, @intCast(tags.len));
 }
 
 pub fn setErrorStack(interp: *Interp) error{OutOfMemory}!void {
@@ -1141,8 +1195,8 @@ pub fn setErrorStack(interp: *Interp) error{OutOfMemory}!void {
     interp.stack_trace.swap(try buildErrorStack(interp));
 }
 
-/// Builds the stack trace as a flat list of {name file line args} repeated once per call
-/// frame. The top (innermost) frame is emitted first.
+/// Builds the stack trace as a flat list of {command file line column args}
+/// repeated once per call frame. The top (innermost) frame is emitted first.
 pub fn buildErrorStack(interp: *Interp) error{OutOfMemory}!Value {
     var trace = try objects.List.newWithCapacity(&.{}, interp.eval_frames.items.len * 4);
     errdefer trace.asHead().dropReference();
@@ -1163,12 +1217,9 @@ pub fn buildErrorStack(interp: *Interp) error{OutOfMemory}!Value {
         const call_frame = &interp.call_frames.items[eval_frame.call_frame];
         const closure_name = call_frame.signature.name.orEmpty();
 
-        const source_info = eval_frame.source_info;
-        const file_name = if (source_info) |info| info.file_name.orEmpty() else heap.interned_empty_string;
-        const base_line = if (source_info) |info| info.line_no else null;
-
-        const base = if (base_line) |val| val else 1;
-        const absolute_line = base + eval_frame.current_line;
+        const file_name = eval_frame.source_info.file_name.orEmpty();
+        const line = eval_frame.source_info.line;
+        const column = eval_frame.source_info.column;
 
         const args_list = try List.newWithCapacity(&.{}, eval_frame.args.len);
         defer args_list.asHead().dropReference();
@@ -1177,7 +1228,8 @@ pub fn buildErrorStack(interp: *Interp) error{OutOfMemory}!Value {
 
         trace.appendAssumeCapacity(closure_name);
         trace.appendAssumeCapacity(file_name);
-        trace.appendAssumeCapacity(objects.Integer.new(absolute_line));
+        trace.appendAssumeCapacity(objects.Integer.new(line));
+        trace.appendAssumeCapacity(objects.Integer.new(column));
         trace.appendAssumeCapacity(args_list.asHead().asValue());
     }
 
@@ -1200,8 +1252,8 @@ fn getCommandAndSelfParam(interp: *Interp, args: []Shimmerable) !struct { comman
     errdefer command.deinit();
 
     const is_method = switch (command) {
-        .closure => |closure| closure.closure.content.is_method,
-        .letrec => |letrec| letrec.closure.closure.content.is_method,
+        .closure => |closure| closure.content.is_method,
+        .letrec => |letrec| letrec.closure.content.is_method,
         .command => false,
     };
     if (is_method) {
@@ -1311,7 +1363,7 @@ pub fn invokeCommandMaybeMethod(
         var dict_name: Shimmerable = .{ .original = as_dict_sugar.dict_name };
         defer dict_name.discardChanges();
         if (try interp.getVariableForMutationInFrame(call_frame, &dict_name) == null) {
-            const args_list = command.closure.closure.content.arg_names;
+            const args_list = command.closure.content.arg_names;
             const self_name = try args_list.items[0].getString();
             try interp.setResultFormatted("Could not update \"{s}\" as it was unset when calling method", .{self_name});
             return error.EvalError;
@@ -1330,25 +1382,30 @@ const ArgSource = enum(u32) { none = std.math.maxInt(u32), _ };
 fn evalCommand(
     interp: *Interp,
     call_frame: u32,
-    source_info: *const objects.Source.Info,
+    file_name: OptionalValue,
     parsed: *evaltypes.ParsedScript,
     command_token_i: *usize,
 ) !void {
-    _ = try interp.pushEvalFrame(call_frame, source_info);
+    const tags = parsed.tokens.items(.tag);
+    const values = parsed.tokens.items(.value);
+
+    // First token of the command is always .start_of_command.
+    const command_info = values[command_token_i.*].asScriptCommand().?;
+    command_token_i.* += 1; // Skip .start_of_command.
+
+    const frame_source: objects.Source.Info = .{
+        .file_name = file_name,
+        .line = command_info.line,
+        .column = command_info.column,
+    };
+    _ = try interp.pushEvalFrame(call_frame, frame_source);
     defer interp.popEvalFrame();
 
     // Registered before any other defer so it runs last, after `args_raw` (which
     // itself lives in the arena) has been deinited. Covers straight-line scripts,
-    // where `evalObjectInner`'s reset would not fire until the script ended.
+    // where `evalInFrame`'s reset would not fire until the script ended.
     const arena_snapshot = heap.local_arena_instance.takeSnapshot();
     defer heap.local_arena_instance.restore(arena_snapshot);
-
-    const tags = parsed.tags;
-
-    // First token of the command is always .parsed_script_command.
-    const command_info = parsed.values[command_token_i.*].asType(evaltypes.ParsedScriptCommand).?;
-    command_token_i.* += 1; // Skip .parsed_script_command.
-    interp.evalFrame().current_line = command_info.line;
 
     // `args_raw` has one extra space at the beginning that can be used to store the
     // `self` param if needed later on. We don't do the shifting in this function though.
@@ -1356,7 +1413,7 @@ fn evalCommand(
     // Contains what is considered to be the current arguments.
     var args = args_raw[1..];
     args_raw[0] = .{ .original = heap.interned_empty_string };
-    // Parallel to `args_raw`, so `writebackArgs` can find where each argument
+    // Parallel to `args_raw`, so `argsShimmerWriteback` can find where each argument
     // was read from.
     var sources_raw = try heap.local_arena.alloc(ArgSource, args_raw.len);
     sources_raw[0] = .none;
@@ -1376,7 +1433,7 @@ fn evalCommand(
             var word_parts: usize = 1;
             const argument_expansion = tags[word_token_i] == .argument_expansion;
             if (tags[word_token_i] == .start_of_word or argument_expansion) {
-                word_parts = @intCast(objects.Integer.asInt(parsed.values[word_token_i]).?);
+                word_parts = @intCast(objects.Integer.asInt(values[word_token_i]).?);
                 word_token_i += 1;
             }
 
@@ -1388,7 +1445,7 @@ fn evalCommand(
                         else => {},
                     }
                     // Simple one-to-one substitution, so an easy case.
-                    const res = try interp.substituteOneToken(tags[word_token_i], parsed.values[word_token_i]);
+                    const res = try interp.substituteOneToken(tags[word_token_i], values[word_token_i]);
                     word_token_i += 1;
                     break :blk res;
                 } else {
@@ -1396,7 +1453,7 @@ fn evalCommand(
                     // parts and merge them into a string.
                     const res = try interp.interpolateTokens(
                         tags[word_token_i..][0..word_parts],
-                        parsed.values,
+                        values,
                         word_token_i,
                         word_parts,
                     );
@@ -1453,49 +1510,61 @@ fn evalCommand(
 /// Shimmer writeback after a command executed. Uses `sources_raw` to follow
 /// tokens back to their source so they can be replaced with their new values.
 fn argsShimmerWriteback(interp: *Interp, call_frame: u32, parsed: *evaltypes.ParsedScript, args_raw: []Shimmerable, sources_raw: []const ArgSource) void {
+    const tags = parsed.tokens.items(.tag);
+    const values = parsed.tokens.items(.value);
     for (args_raw, sources_raw) |*arg, source| {
         if (source == .none) continue;
         const new_value = arg.shimmered.asValue() orelse continue;
 
         const token_i = @backingInt(source);
-        switch (parsed.tags[token_i]) {
+        switch (tags[token_i]) {
             .simple_string => {
-                const token = &parsed.values[token_i];
+                const token = &values[token_i];
                 // A recursive evaluation of this script may have already
                 // written back to this token.
                 if (token.asPtr() != null and token.asPtr() == arg.original.asPtr()) token.swap(new_value.takeReference());
             },
-            .variable_subst => vartypes.variableShimmerWriteback(interp, call_frame, parsed.values[token_i], arg.original, new_value),
+            .variable_subst => vartypes.variableShimmerWriteback(interp, call_frame, values[token_i], arg.original, new_value),
             else => unreachable,
         }
     }
 }
 
-pub fn evalInFrame(interp: *Interp, call_frame: u32, script: *Shimmerable) InternalEvalError!void {
+pub fn evalInFrame(interp: *Interp, call_frame: u32, script: Value) InternalEvalError!void {
     if (interp.stop_executing.load(.monotonic)) return error.Exit;
 
-    if (script.current().asType(List)) |list| return interp.evalList(call_frame, script, list);
+    // Take a reference to the script to avoid it from mutating while this function runs.
+    script.incrRefCount();
+    defer script.dropReference();
+
+    if (script.asType(List)) |list| {
+        // We only will evaluate it as a list if it has no string, because
+        // the script parsing rules are different than the list parsing rules.
+        if (script.asPtr().?.maybeGetString() == null) return interp.evalList(call_frame, script, list);
+    }
 
     const arena_snapshot = heap.local_arena_instance.takeSnapshot();
     defer heap.local_arena_instance.restore(arena_snapshot);
 
-    var det: ErrorDetails = undefined;
-    const parsed = try interp.wrapError(&det, ParsedScript.parse(&det, script));
+    const parsed = try interp.getScript(script);
+    defer parsed.asHead().dropReference();
+
     // Reset the interpreter result. Commands don't need to set the result,
     // so we preemptively clear it.
     interp.setEmptyResult();
 
     // Don't evaluate empty scripts.
-    if (parsed.tags.len <= 1) return;
+    if (parsed.tokens.len == 0) return;
 
     // Execute every command sequentially until the end of the script or an error occurs.
+    const file_name: OptionalValue = evaltypes.getSourceInfoOrDefault(script).file_name;
     var command_token_i: usize = 0;
 
     // Loop through the script's commands.
-    while (command_token_i < parsed.tags.len) {
+    while (command_token_i < parsed.tokens.len) {
         const token_i_at_start = command_token_i;
 
-        const command_result = interp.evalCommand(call_frame, script, parsed, &command_token_i);
+        const command_result = interp.evalCommand(call_frame, file_name, parsed, &command_token_i);
 
         if (interp.stop_executing.load(.monotonic)) {
             return error.Exit;
@@ -1520,12 +1589,14 @@ pub fn evalInFrame(interp: *Interp, call_frame: u32, script: *Shimmerable) Inter
                             // Something went wrong when initializing the eval frame,
                             // so we'll set up a dummy frame, so there's at least a
                             // line number and file name.
-                            const frame = try interp.pushEvalFrame(call_frame, evaltypes.getSourceInfo(script.current()));
+                            const command_info = parsed.tokens.items(.value)[token_i_at_start].asScriptCommand().?;
+                            const frame_source: objects.Source.Info = .{
+                                .file_name = file_name,
+                                .line = command_info.line,
+                                .column = command_info.column,
+                            };
+                            _ = try interp.pushEvalFrame(call_frame, frame_source);
                             defer interp.popEvalFrame();
-
-                            const command_info = parsed.values[token_i_at_start].asType(evaltypes.ParsedScriptCommand).?;
-
-                            interp.eval_frames.items[frame].current_line = command_info.line;
 
                             try interp.setErrorStack();
                         } else {
@@ -1557,9 +1628,11 @@ pub fn evalTopLevel(interp: *Interp, script: Value) heap.EvalError!void {
 pub fn evalValue(interp: *Interp, script: Value) InternalEvalError!void {
     // Reset the stack trace at each new top-level invocation.
     interp.stack_trace.swapWithNone();
-    return interp.evalInFrame(interp.callFrameIdx(), script, null);
+    return interp.evalInFrame(interp.callFrameIdx(), script);
 }
 
+/// `script` and `List` are borrowed, so they must stay alive and not shimmer for
+/// the duration of this call.
 fn evalList(interp: *Interp, call_frame: u32, script: Value, list: *List) InternalEvalError!void {
     if (interp.stop_executing.load(.monotonic)) return error.Exit;
     interp.setEmptyResult();
@@ -1567,8 +1640,8 @@ fn evalList(interp: *Interp, call_frame: u32, script: Value, list: *List) Intern
 
     // The list was built from values elsewhere, so the best location for the
     // command is wherever its first word came from.
-    const source_info = list.items[0].asType(objects.Source) orelse script.asType(objects.Source);
-    _ = try interp.pushEvalFrame(call_frame, source_info);
+    const source_info = evaltypes.getSourceInfo(list.items[0]) orelse evaltypes.getSourceInfo(script);
+    _ = try interp.pushEvalFrame(call_frame, if (source_info) |info| info.* else .default);
     defer interp.popEvalFrame();
 
     const arena_snapshot = heap.local_arena_instance.takeSnapshot();
@@ -1615,28 +1688,20 @@ pub fn evalFile(interp: *Interp, filename: []const u8) InternalEvalError!void {
 
     const filename_value = try objects.String.newValue(filename);
     defer filename_value.dropReference();
-    const source = try objects.Source.new(bytes, filename_value.asOptional(), 1);
+    const source = try objects.Source.new(bytes, .{
+        .file_name = filename_value.asOptional(),
+        .line = 1,
+        .column = 1,
+    });
     defer source.asHead().dropReference();
 
     try interp.evalValue(source.asHead().asValue());
 }
 
 pub fn clearCachesRetainingCapacity(interp: *Interp) void {
-    var scripts = interp.parsed_scripts.valueIterator();
-    while (scripts.next()) |script| script.*.asHead().dropReference();
-    interp.parsed_scripts.clearRetainingCapacity();
-
-    var exprs = interp.parsed_exprs.valueIterator();
-    while (exprs.next()) |expr| expr.*.asHead().dropReference();
-    interp.parsed_exprs.clearRetainingCapacity();
-
-    var closures = interp.parsed_closures.valueIterator();
-    while (closures.next()) |closure| closure.*.asHead().dropReference();
-    interp.parsed_closures.clearRetainingCapacity();
-
-    var substs = interp.parsed_substs.valueIterator();
-    while (substs.next()) |subst| subst.*.asHead().dropReference();
-    interp.parsed_substs.clearRetainingCapacity();
+    var entries = interp.eval_cache.valueIterator();
+    while (entries.next()) |entry| entry.*.dropReference();
+    interp.eval_cache.clearRetainingCapacity();
 }
 
 /// Reads `filename` and evaluates it in a call frame of its own, then hands
@@ -1662,7 +1727,11 @@ pub fn evalFileAsModule(interp: *Interp, filename: []const u8) InternalEvalError
 
     const filename_value = try objects.String.newValue(filename);
     defer filename_value.dropReference();
-    const source = try objects.Source.new(bytes, filename_value.asOptional(), 1);
+    const source = try objects.Source.new(bytes, .{
+        .file_name = filename_value.asOptional(),
+        .line = 1,
+        .column = 1,
+    });
     defer source.asHead().dropReference();
     const script = source.asHead().asValue();
 
@@ -1680,15 +1749,13 @@ pub fn evalFileAsModule(interp: *Interp, filename: []const u8) InternalEvalError
         .scope = parent_scope,
         .has_args_parameter = false,
         .is_method = false,
-        // Fresh, since the module runs in its own scope.
-        .closure_id = .next(),
     }, null);
     defer {
         var frame_mut = interp.call_frames.pop().?;
         frame_mut.deinit();
     }
 
-    interp.evalValueInFrame(call_frame_idx, script, null) catch |err| switch (err) {
+    interp.evalInFrame(call_frame_idx, script) catch |err| switch (err) {
         error.PropagateResult => {
             interp.return_propagate.left_to_go = 0;
             return interp.setErrorString("cannot return from import");
@@ -1702,7 +1769,7 @@ pub fn evalFileAsModule(interp: *Interp, filename: []const u8) InternalEvalError
     return try narrowToEvalError(interp.captureScope(call_frame_idx));
 }
 
-pub fn init() !Interp {
+pub fn init(cfg: struct { cache_capacity: u32 = 512 }) !Interp {
     var new_interp: Interp = .{
         .result = heap.interned_empty_string,
         .eval_frames = .empty,
@@ -1719,9 +1786,12 @@ pub fn init() !Interp {
         .pending_error_during = .none,
         .pending_tailcall = null,
         .stop_executing = .init(false),
+        .eval_cache = undefined,
         // TODO: init per interpreter
         .prng = .init(0),
     };
+    new_interp.eval_cache = try EvalCache.initWithCapacity(heap.global_gpa, cfg.cache_capacity);
+    errdefer new_interp.eval_cache.deinit(heap.global_gpa);
 
     {
         var arg_names = try objects.List.new(&.{});
@@ -1739,7 +1809,6 @@ pub fn init() !Interp {
             .scope = null,
             .has_args_parameter = false,
             .is_method = false,
-            .closure_id = .next(),
         }, null);
     }
     errdefer new_interp.call_frames.deinit(heap.global_gpa);
@@ -1748,8 +1817,7 @@ pub fn init() !Interp {
     _ = try new_interp.eval_frames.append(heap.global_gpa, .{
         .args = &.{},
         .call_frame = 0,
-        .current_line = 0,
-        .source_info = null,
+        .source_info = .default,
     });
     errdefer new_interp.eval_frames.deinit(heap.global_gpa);
 
@@ -1770,22 +1838,10 @@ pub fn deinit(interp: *Interp) void {
     interp.call_frames.deinit(heap.global_gpa);
     interp.eval_frames.deinit(heap.global_gpa);
 
-    // Clean up caches as well.
-    var scripts = interp.parsed_scripts.valueIterator();
-    while (scripts.next()) |script| script.*.asHead().dropReference();
-    interp.parsed_scripts.deinit(heap.global_gpa);
-
-    var exprs = interp.parsed_exprs.valueIterator();
-    while (exprs.next()) |expr| expr.*.asHead().dropReference();
-    interp.parsed_exprs.deinit(heap.global_gpa);
-
-    var closures = interp.parsed_closures.valueIterator();
-    while (closures.next()) |closure| closure.*.asHead().deinit();
-    interp.parsed_closures.deinit(heap.global_gpa);
-
-    var substs = interp.parsed_substs.valueIterator();
-    while (substs.next()) |subst| subst.*.asHead().dropReference();
-    interp.parsed_substs.deinit(heap.global_gpa);
+    // Clean up cache as well.
+    var entries = interp.eval_cache.valueIterator();
+    while (entries.next()) |entry| entry.*.dropReference();
+    interp.eval_cache.deinit(heap.global_gpa);
 }
 
 // Export various utility functions with a nicer interface.

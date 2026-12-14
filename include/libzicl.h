@@ -546,8 +546,8 @@ Zicl_RetCode Zicl_DictShimmerWriteback(Zicl_Dict *dict, Zicl_Val key, Zicl_Val v
 /* Sources */
 typedef struct Zicl_Source {
     Zicl_OptVal file_name;
-    uint32_t line_no;
-    void *_hash;
+    uint32_t line;
+    uint32_t column;
 } Zicl_Source;
 
 /* Cast `value` to a Source object, or return NULL. */
@@ -561,7 +561,7 @@ const char *Zicl_SourceGetFilename(Zicl_Val source);
 /* -1 if not a source. */
 int Zicl_SourceGetLine(Zicl_Val source);
 /* On success replace `value` with a new value, but with source info attached. */
-Zicl_RetCode Zicl_AttachSource(Zicl_Val *value, const char *filename, int line_no);
+Zicl_RetCode Zicl_AttachSource(Zicl_Val *value, const char *filename, int line);
 
 /* COW helpers. `Zicl_AsSourceMut` attempts to prepare `value` for in-place mutation,
  * setting `out` to the list pointer on success. If not successful, `Zicl_AsSourceMut`

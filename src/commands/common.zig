@@ -97,7 +97,6 @@ pub const FuzzSandbox = struct {
     /// change the next input's allocations.
     root_scope: *objects.Dictionary,
     no_arg_names: *objects.List,
-    closure_id: evaltypes.ClosureId,
     prng: std.Random.DefaultPrng,
 
     /// Deep recursion grows the frame stacks, and they keep that capacity
@@ -128,7 +127,6 @@ pub const FuzzSandbox = struct {
         return .{
             .root_scope = root_scope,
             .no_arg_names = no_arg_names,
-            .closure_id = .next(),
             .prng = interp.prng,
         };
     }
@@ -156,17 +154,15 @@ pub const FuzzSandbox = struct {
             .scope = sandbox.root_scope,
             .has_args_parameter = false,
             .is_method = false,
-            .closure_id = sandbox.closure_id,
         };
         var args = [_]Shimmerable{.{ .original = heap.InternedString.newValue("fuzz") }};
         defer args[0].discardChanges();
-        const cache_key = try Interp.parseCacheKey(sandbox.closure_id, body);
 
         const previous_fence = interp.call_frame_fence;
         interp.call_frame_fence = interp.callFrame().level + 1;
         defer interp.call_frame_fence = previous_fence;
 
-        try interp.callClosure(&content, null, cache_key, &args, null);
+        try interp.callClosure(&content, null, &args, null);
     }
 
     pub fn reset(sandbox: *const FuzzSandbox, interp: *Interp) !void {

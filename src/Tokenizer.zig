@@ -16,7 +16,7 @@ const Tokenizer = @This();
 
 buffer: []const u8,
 index: u32,
-line_no: u32,
+line: u32,
 /// Used to calculate column numbers.
 line_start: u32,
 /// Add this to a token when emitting.
@@ -37,8 +37,8 @@ error_details: ?ErrorDetails,
 
 pub const ErrorDetails = struct {
     index: u32,
-    line_no: u32,
-    column_no: u32,
+    line: u32,
+    column: u32,
 };
 
 const ScriptError = error{
@@ -64,9 +64,10 @@ pub const Token = struct {
     pub const Location = struct {
         start: u32,
         end: u32,
-        line_no: u32,
         /// 1-indexed.
-        column_no: u32,
+        line: u32,
+        /// 1-indexed.
+        column: u32,
     };
 
     pub const Tag = enum(u8) {
@@ -154,14 +155,14 @@ pub const boolean_mapping = .{
     .{ "0", false }, .{ "false", false }, .{ "no", false }, .{ "off", false },
 };
 
-/// `line_no` and `column_no` should be 1-indexed.
-pub fn init(buffer: []const u8, line_no: u32, column_no: u32) Tokenizer {
+/// `line` and `column` should be 1-indexed.
+pub fn init(buffer: []const u8, line: u32, column: u32) Tokenizer {
     return .{
         .buffer = buffer,
         .index = 0,
-        .line_no = line_no,
+        .line = line,
         .line_start = 0,
-        .column_offset = column_no - 1,
+        .column_offset = column - 1,
         .in_quote = false,
         .comment_possible = true,
         .can_parse_arg_expansion = false,
@@ -470,8 +471,8 @@ pub fn nextVariableToken(self: *Tokenizer) error{ MissingCloseBrace, MissingClos
         self.advance(1);
         // set new token location to inside the brace
         token.loc.start = self.index;
-        token.loc.line_no = self.line_no;
-        token.loc.column_no = self.columnNo();
+        token.loc.line = self.line;
+        token.loc.column = self.currentColumn();
 
         // search for closing brace
         var found_closing_brace = false;
@@ -1108,8 +1109,8 @@ pub fn nextNumberToken(self: *Tokenizer) !Token {
         } else |_| {
             self.error_details = .{
                 .index = token.loc.start,
-                .line_no = token.loc.line_no,
-                .column_no = token.loc.column_no,
+                .line = token.loc.line,
+                .column = token.loc.column,
             };
             return error.NotNumber;
         }
@@ -1137,8 +1138,8 @@ pub fn nextNumberToken(self: *Tokenizer) !Token {
         } else |_| {
             self.error_details = .{
                 .index = token.loc.start,
-                .line_no = token.loc.line_no,
-                .column_no = token.loc.column_no,
+                .line = token.loc.line,
+                .column = token.loc.column,
             };
             return error.NotNumber;
         }
@@ -1160,15 +1161,15 @@ pub fn convertTokenizerError(gpa: std.mem.Allocator, err: Tokenizer.Error) error
     };
 }
 
-fn columnNo(self: *const Tokenizer) u32 {
+fn currentColumn(self: *const Tokenizer) u32 {
     return self.index - self.line_start + 1 + self.column_offset;
 }
 
 fn currentErrorDetails(self: *const Tokenizer) ErrorDetails {
     return .{
         .index = self.index,
-        .line_no = self.line_no,
-        .column_no = self.columnNo(),
+        .line = self.line,
+        .column = self.currentColumn(),
     };
 }
 
@@ -1178,20 +1179,20 @@ fn eofToken(self: *const Tokenizer) Token {
         .loc = .{
             .start = self.index,
             .end = self.index,
-            .line_no = self.line_no,
-            .column_no = self.columnNo(),
+            .line = self.line,
+            .column = self.currentColumn(),
         },
     };
 }
 
-/// Initializes `.start`, `.line_no`, and `.column_no`. Caller must initialize `.tag` and `.end`.
+/// Initializes `.start`, `.line`, and `.column`. Caller must initialize `.tag` and `.end`.
 fn newToken(self: *const Tokenizer) Token {
     return .{
         .tag = undefined,
         .loc = .{
             .start = self.index,
-            .line_no = self.line_no,
-            .column_no = self.columnNo(),
+            .line = self.line,
+            .column = self.currentColumn(),
             .end = undefined,
         },
     };
@@ -1227,7 +1228,7 @@ fn peek(self: *Tokenizer, ahead_by: usize) ?u8 {
 fn advance(self: *Tokenizer, count: usize) void {
     for (0..count) |_| {
         if (self.buffer[self.index] == '\n') {
-            self.line_no += 1;
+            self.line += 1;
             self.line_start = self.index + 1;
             self.column_offset = 0;
         }
@@ -1327,8 +1328,8 @@ fn testNextTokenLoc(
     const next = try parser.nextScriptToken();
     try expectEqual(expected_type, next.tag);
     try expectEqualSlices(u8, expected_value, parser.buffer[next.loc.start..next.loc.end]);
-    try expectEqual(expected_line, next.loc.line_no);
-    try expectEqual(expected_col, next.loc.column_no);
+    try expectEqual(expected_line, next.loc.line);
+    try expectEqual(expected_col, next.loc.column);
 }
 
 test "a quote only opens a word at the start of one" {
@@ -1391,36 +1392,36 @@ test "column numbers" {
     var expr = Tokenizer.init("(NaN, true)", 2, 3);
     const lp = try expr.nextExpressionToken();
     try expectEqual(.l_paren, lp.tag);
-    try expectEqual(@as(u32, 2), lp.loc.line_no);
-    try expectEqual(@as(u32, 3), lp.loc.column_no);
+    try expectEqual(@as(u32, 2), lp.loc.line);
+    try expectEqual(@as(u32, 3), lp.loc.column);
 
     const nan = try expr.nextExpressionToken();
     try expectEqual(.float, nan.tag);
     try expectEqualSlices(u8, "NaN", expr.buffer[nan.loc.start..nan.loc.end]);
-    try expectEqual(@as(u32, 4), nan.loc.column_no);
+    try expectEqual(@as(u32, 4), nan.loc.column);
 
     const comma = try expr.nextExpressionToken();
     try expectEqual(.comma, comma.tag);
-    try expectEqual(@as(u32, 7), comma.loc.column_no);
+    try expectEqual(@as(u32, 7), comma.loc.column);
 
     const kw_true = try expr.nextExpressionToken();
     try expectEqual(.keyword_true, kw_true.tag);
     try expectEqualSlices(u8, "true", expr.buffer[kw_true.loc.start..kw_true.loc.end]);
-    try expectEqual(@as(u32, 9), kw_true.loc.column_no);
+    try expectEqual(@as(u32, 9), kw_true.loc.column);
 
     const rp = try expr.nextExpressionToken();
     try expectEqual(.r_paren, rp.tag);
-    try expectEqual(@as(u32, 13), rp.loc.column_no);
+    try expectEqual(@as(u32, 13), rp.loc.column);
 
     const eof = try expr.nextExpressionToken();
     try expectEqual(.end_of_file, eof.tag);
-    try expectEqual(@as(u32, 14), eof.loc.column_no);
+    try expectEqual(@as(u32, 14), eof.loc.column);
 
-    // Error details track column_no.
+    // Error details track column.
     var unclosed = Tokenizer.init("abc [def", 3, 2);
     _ = try unclosed.nextScriptToken(); // "abc"
     _ = try unclosed.nextScriptToken(); // " "
     try testing.expectError(error.MissingCloseBracket, unclosed.nextScriptToken());
-    try expectEqual(@as(u32, 3), unclosed.error_details.?.line_no);
-    try expectEqual(@as(u32, 6), unclosed.error_details.?.column_no);
+    try expectEqual(@as(u32, 3), unclosed.error_details.?.line);
+    try expectEqual(@as(u32, 6), unclosed.error_details.?.column);
 }
