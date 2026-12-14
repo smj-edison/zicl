@@ -10,3 +10,6 @@ perf.data.old
 jimtcl
 tcl
 fuzz-crashes
+
+TODO.md
+*.o

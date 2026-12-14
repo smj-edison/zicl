@@ -1,0 +1,11 @@
+- Write for a reader fluent in Zig and low-level programming (atomics, ownership, memory layout) with only a high-level view of zicl, not someone who watched the code being written. Never include scratch work, internal thought processes, temporary state, or bug-fix history. Do not leave comments after fixing ownership/refcount bugs unless the pattern is genuinely non-standard.
+- Keep comments brief. Prefer "why" (and occasional "how") comments; avoid "what" comments unless the logic is dense. Comment exceptions, not conventions (e.g., omit that `interp.getInteger` reports errors; comment only when a call site deliberately bypasses it).
+- Split doc comments from implementation details: put caller-facing contract (inputs, outputs, caller ownership, required caveats) on the signature, and put internal mechanics and state transitions inside the function body.
+- Give tricky edge cases a short concrete Tcl example in a triple-backtick block under the prose (see `DictSugar` in `src/vartypes.zig`).
+- Preserve important comments when porting or refactoring code.
+- Use ASCII only (no em-dashes or arrows). Prefer commas or `--`, minimize parenthetical asides, and keep sentences linear.
+- Follow the known-new contract: connect each sentence to something already introduced before introducing new information.
+- Write Tcl as Tcl, not TCL. End every comment with terminal punctuation (`.`, `!`, etc.).
+- Use `_emphasis_` rather than UPPERCASE, except greppable tags (`TODO`, `FIXME`, `PERF`, `HACK`).
+- Wrap variables and code identifiers in backticks, except integer types (i64, u5), error types (error.OutOfMemory), enum values, and bracketed command names ([puts], not `puts`).
+- Naming: use `val` (not `h`) in short `if (opt) |val|`, `err` (not `e`), and clear names over terse abbreviations (`frame` or `eval_frame`, not `ef`).
