@@ -211,6 +211,16 @@ int main(void) {
     Zicl_Interp *interp = Zicl_CreateInterp();
     CHECK(interp != NULL);
 
+    /* Source info is always present on a frame; the root frame defaults to
+     * 1:1 with no file name. Borrowed from the frame, not owned. */
+    {
+        const Zicl_Source *info = Zicl_CurrentEvalFrameSourceInfo(interp);
+        CHECK(info != NULL);
+        CHECK(info->line == 1 && info->column == 1);
+        CHECK(Zicl_IsNone(info->file_name));
+        CHECK(Zicl_EvalFrameSourceInfo(interp, 0) == info);
+    }
+
     /* Strings and reference counting. */
     {
         Zicl_Val s;
@@ -301,6 +311,18 @@ int main(void) {
         CHECK(Zicl_Equals(iv, h, &eq) == ZICL_OK && eq == 1);
         Zicl_DropRef(h);
         /* No DecrRefCount: interned carries no object reference. */
+    }
+
+    /* Canonical empty string: shared with the Zig side, so it is
+     * pointer-identical to the value Zicl_NewString produces for length 0. */
+    {
+        Zicl_Val empty;
+        CHECK(Zicl_NewString(&empty, "", 0) == ZICL_OK);
+        CHECK(Zicl_QuickEquals(Zicl_EmptyVal, empty));
+        CHECK(Zicl_RefCount(Zicl_EmptyVal) == 0);
+        int len = -1;
+        CHECK(Zicl_GetString(Zicl_EmptyVal, &len) != NULL && len == 0);
+        Zicl_DropRef(empty);  /* no-op: interned carries no object reference */
     }
 
     /* Cross-thread marking: a marked object can no longer be mutated in place. */

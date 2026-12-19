@@ -1382,7 +1382,7 @@ pub const Closure = struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObjectUninitialized(Closure);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         errdefer new_obj.head.invalidateString();
 
         const new_content = try heap.global_gpa.create(Content);
@@ -1601,7 +1601,7 @@ pub const Letrec = struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObjectUninitialized(Letrec);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
 
         const as_letrec = src.asTypeConst(Letrec).?;
         as_letrec.scope.asHead().incrRefCount();

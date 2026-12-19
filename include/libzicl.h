@@ -150,6 +150,9 @@ static inline Zicl_Val Zicl_InternStr(const char *ptr) {
     return v;
 }
 
+/* Canonical empty string. */
+extern const Zicl_Val Zicl_EmptyVal;
+
 /* Zicl objects are a head + a body, where the body is a section of
  * reinterpretable memory. Each implementation is free to interpret this body
  * memory however it wants. This max size of this body is
@@ -380,8 +383,10 @@ Zicl_Val Zicl_GetErrorStack(Zicl_Interp *interp);
 Zicl_RetCode Zicl_MakeErrorMessage(Zicl_Interp *interp);
 Zicl_OptVal Zicl_GetClosureNameBeingEvaluated(Zicl_Interp *interp);
 uint32_t Zicl_CurrentEvalFrameIdx(Zicl_Interp *interp);
-/* The source info for the script currently evaluating, or null if non-existent.
- * Remains alive as long as the stack frame it's from is alive. */
+/* The source info for the currently evaluating command, and for a specific
+ * eval frame. Both are never NULL; `file_name` is ZICL_NONE when the location
+ * has no file, and line/column default to 1:1. Borrowed from the frame: valid
+ * only while that frame remains on the stack. */
 const struct Zicl_Source *Zicl_CurrentEvalFrameSourceInfo(Zicl_Interp *interp);
 const struct Zicl_Source *Zicl_EvalFrameSourceInfo(Zicl_Interp *interp, uint32_t frame);
 Zicl_Val Zicl_GetResult(Zicl_Interp *interp);
@@ -477,8 +482,10 @@ Zicl_Val Zicl_BoxList(Zicl_List *list);
 Zicl_List *Zicl_RefList(Zicl_List *list);
 void Zicl_DropRefList(Zicl_List *list);
 
+Zicl_List *Zicl_DupList(const Zicl_List *listPtr);
 Zicl_RetCode Zicl_ShimmerToList(Zicl_Interp *interp, Zicl_Shim *shim, const Zicl_List **out);
 const Zicl_Val *Zicl_ListItems(const Zicl_List *listPtr);
+Zicl_Val *Zicl_ListItemsMut(Zicl_List *listPtr);
 int Zicl_ListLength(const Zicl_List *listPtr);
 /* ZICL_NONE if `index` is out of range. */
 Zicl_OptVal Zicl_ListGetItem(Zicl_Interp *interp, Zicl_Val *list, int index);

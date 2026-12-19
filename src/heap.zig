@@ -1714,13 +1714,11 @@ pub const Object = extern struct {
         }
     }
 
-    pub fn duplicateHeadOnto(src: *const Object, dest: *Object) error{OutOfMemory}!void {
-        dest.vtable = src.vtable;
-        dest.cache_id = src.cache_id;
-        dest.metadata = .{
-            .cross_thread = false,
-        };
-        dest.hash_metadata = .init(.{
+    /// Transfers cache id. Does not transfer vtable.
+    pub fn initHeadBasedOn(self: *Object, src: *const Object) error{OutOfMemory}!void {
+        self.cache_id = src.cache_id;
+        self.metadata = .{ .cross_thread = false };
+        self.hash_metadata = .init(.{
             .hash_registered = false,
             .is_representative = false,
         });
@@ -1728,8 +1726,8 @@ pub const Object = extern struct {
         switch (src.getStringDetails()) {
             .normal => |normal| {
                 const new_str = try global_gpa.dupeSentinel(u8, normal, 0);
-                dest.string = .init(new_str.ptr);
-                dest.string_metadata = .init(.{
+                self.string = .init(new_str.ptr);
+                self.string_metadata = .init(.{
                     .has_value = true,
                     .is_special = false,
                     .len = @intCast(new_str.len),
@@ -1737,16 +1735,16 @@ pub const Object = extern struct {
             },
             .special => |special| {
                 special.takeReference();
-                dest.string = .init(special);
-                dest.string_metadata = .init(.{
+                self.string = .init(special);
+                self.string_metadata = .init(.{
                     .has_value = true,
                     .is_special = true,
                     .len = math.maxInt(u16),
                 });
             },
             .none => {
-                dest.string = .init(null);
-                dest.string_metadata = .init(.{
+                self.string = .init(null);
+                self.string_metadata = .init(.{
                     .has_value = false,
                     .is_special = false,
                     .len = 0,
@@ -1754,13 +1752,13 @@ pub const Object = extern struct {
             },
         }
 
-        dest.ref_count = 1;
+        self.ref_count = 1;
     }
 
     pub fn duplicateStringOnly(src: *const Object) !*Object {
         const new_obj = try newObjectUninitialized(objects.None);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         // `duplicateHeadOnto` copies the head, but not the body, which means
         // it'll potentially copy a vtable that no longer applies.
         new_obj.head.vtable = &objects.None.vtable;

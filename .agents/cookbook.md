@@ -99,7 +99,7 @@ pub const MyType = struct {
     fn duplicate(src: *const heap.Object) !*heap.Object {
         const new_obj = try heap.Object.newObjectUninitialized(MyType);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         new_obj.body.field = src.asTypeConst(MyType).?.field;
         return new_obj.head;
     }

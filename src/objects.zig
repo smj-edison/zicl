@@ -248,7 +248,7 @@ pub const None = struct {
 
         const new_obj = try Object.newObjectUninitialized(None);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         return new_obj.head;
     }
 
@@ -384,7 +384,7 @@ pub const String = struct {
         assert(src.getStringDetails() != .none);
         const new_obj = try Object.newObjectUninitialized(String);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
 
         new_obj.body.codepoint_length = .init(src.asTypeConst(String).?.codepoint_length.load(.monotonic));
 
@@ -501,7 +501,7 @@ pub const Source = extern struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObjectUninitialized(Source);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
 
         const cast_src = src.asTypeConst(Source).?;
         new_obj.body.* = .{
@@ -631,7 +631,7 @@ pub const HashReference = struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObject(HashReference);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         errdefer new_obj.head.invalidateString();
 
         new_obj.body.ref = src.asTypeConst(HashReference).?.ref.takeReference();
@@ -779,7 +779,7 @@ pub const Index = struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObjectUninitialized(Index);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
 
         const as_index = src.asTypeConst(Index).?;
         new_obj.body.index = as_index.index;
@@ -895,7 +895,7 @@ pub const Float = struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObject(Float);
         errdefer new_obj.head.deinit();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
 
         const as_float = src.asTypeConst(Float).?;
         new_obj.body.value = as_float.value;
@@ -1013,7 +1013,7 @@ pub const Integer = struct {
     fn duplicate(src: *const Object) !*Object {
         const new_obj = try Object.newObjectUninitialized(Integer);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
 
         new_obj.body.value = src.asTypeConst(Integer).?.value;
 
@@ -1142,7 +1142,7 @@ pub fn EnumConstructor(comptime E: type, include_numbers: bool) type {
             assert(src.getStringDetails() != .none);
             const new_obj = try Object.newObjectUninitialized(Self);
             errdefer new_obj.head.freeBacking();
-            try src.duplicateHeadOnto(new_obj.head);
+            try new_obj.head.initHeadBasedOn(src);
 
             new_obj.body.variant = src.asTypeConst(Self).?.variant;
 
@@ -1541,7 +1541,7 @@ pub const List = struct {
     /// the string rep. This drops the old item, so be sure to reference the
     /// old item if you still need it.
     pub fn shimmerWriteback(list: *List, index: usize, value: Value) void {
-        assert(!list.asHead().metadata.cross_thread);
+        assert(list.asHead().canMutate());
         list.items[index].swap(value.takeReference());
         // Don't invalidate the string, since string parsing isn't injective.
     }
@@ -1685,7 +1685,7 @@ pub const List = struct {
         const as_list = src.asTypeConst(List).?;
         const new_obj = try Object.newObjectUninitialized(List);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         errdefer new_obj.head.invalidateString();
 
         const new_items = try heap.global_gpa.alloc(Value, as_list.capacity);
@@ -1966,7 +1966,7 @@ pub const Dictionary = struct {
     /// doesn't invalidate the dictionary's current string. This drops the old
     /// value, so be sure to reference the old value if you still need it.
     pub fn shimmerWriteback(dict: *Dictionary, key: Value, value: Value) !void {
-        assert(!dict.asHead().metadata.cross_thread);
+        assert(dict.asHead().canMutate());
 
         // Ensure the key already has a hash, since the table requires everything used
         // to have a precomputed hash.
@@ -2554,7 +2554,7 @@ pub const Dictionary = struct {
         const as_dict = src.asTypeConst(Dictionary).?;
         const new_obj = try Object.newObjectUninitialized(Dictionary);
         errdefer new_obj.head.freeBacking();
-        try src.duplicateHeadOnto(new_obj.head);
+        try new_obj.head.initHeadBasedOn(src);
         errdefer new_obj.head.invalidateString();
 
         const item_backing = try heap.global_gpa.alloc(Value, as_dict.capacity);

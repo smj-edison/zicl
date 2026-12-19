@@ -39,6 +39,10 @@ threadlocal var io_thread_control: *Threaded.Thread = undefined;
 
 extern fn dumpLastTouchedTrace(fd: i32) void;
 
+/// The canonical empty string. Backed by a static literal, so its reference
+/// count is a no-op and C consumers may hold it indefinitely.
+export const Zicl_EmptyVal: Value = heap.interned_empty_string;
+
 pub fn ziclLog(
     comptime level: std.log.Level,
     comptime scope: @EnumLiteral(),
@@ -235,7 +239,7 @@ export fn Zicl_Duplicate(value: Value, out: *Value) ReturnCode {
 
 export fn Zicl_DuplicateHead(obj: *const heap.Object, out: **heap.Object) ReturnCode {
     const new_obj = heap.Object.newObjectWithVTable(obj.vtable) catch return .oom;
-    obj.duplicateHeadOnto(new_obj) catch {
+    new_obj.initHeadBasedOn(obj) catch {
         heap.global_gpa.destroy(new_obj);
         return .oom;
     };
@@ -291,6 +295,26 @@ export fn Zicl_NewObj(
     const obj = heap.Object.newObjectWithVTable(vtable) catch return null;
     obj.string = .init(null);
     obj.string_metadata = .init(.{});
+
+    out_body.* = &obj.body_backing;
+    return obj;
+}
+
+export fn Zicl_NewObjDupString(
+    vtable: *const heap.Object.VTable,
+    size: c_int,
+    from: *heap.Object,
+    out_body: *?*anyopaque,
+) ?*heap.Object {
+    if (size > heap.Object.body_max_size) {
+        @panic("Zicl_NewObj size exceeds ZICL_OBJECT_BODY_MAX_SIZE");
+    }
+
+    const obj = heap.Object.newObjectWithVTable(vtable) catch return null;
+    obj.initHeadBasedOn(from) catch {
+        heap.global_gpa.destroy(obj);
+        return null;
+    };
 
     out_body.* = &obj.body_backing;
     return obj;
@@ -465,9 +489,11 @@ export fn Zicl_RefList(list: *List) *List {
     return list;
 }
 
-/// Copy-on-write in-place entry point. `Zicl_ListShimmerWriteback` is a
-/// different operation: it writes a shimmered child back into a list slot in
-/// place, preserving the list's string rep.
+export fn Zicl_DupList(list: *List) ?*List {
+    const new_wrapped = list.asHead().duplicate() catch return null;
+    return new_wrapped.asType(List).?;
+}
+
 export fn Zicl_AsListMut(interp: *Interp, value: Value, out: *?*List) ReturnCode {
     out.* = null;
     var det: ErrorDetails = undefined;
@@ -495,6 +521,10 @@ export fn Zicl_ShimmerToList(interp: *Interp, shim: *Shimmerable, out: *?*const 
 }
 
 export fn Zicl_ListItems(list: *const List) [*]const Value {
+    return list.items.ptr;
+}
+
+export fn Zicl_ListItemsMut(list: *const List) [*]Value {
     return list.items.ptr;
 }
 
@@ -847,10 +877,11 @@ export fn Zicl_LoadLibrary(interp: *Interp, path: [*:0]const u8) ReturnCode {
     return ReturnCode.fromErrorUnion(load.loadLibrary(interp, std.mem.span(path)));
 }
 
-/// Where the current command came from, or null if it has no location.
-/// Borrowed from the frame: valid only while it remains on the stack.
-export fn Zicl_CurrentEvalFrameSourceInfo(interp: *Interp) ?*const objects.Source.Info {
-    return if (interp.evalFrame().source_info) |*info| info else null;
+/// Where the current command came from. Borrowed from the frame: valid only
+/// while it remains on the stack. `file_name` is `ZICL_NONE` when there is no
+/// file, and line/column default to 1:1.
+export fn Zicl_CurrentEvalFrameSourceInfo(interp: *Interp) *const objects.Source.Info {
+    return &interp.evalFrame().source_info;
 }
 
 /// The name of the closure currently executing in the current call frame,
@@ -865,11 +896,12 @@ export fn Zicl_CurrentEvalFrameIdx(interp: *Interp) u32 {
     return interp.evalFrameIdx();
 }
 
-/// Where eval frame `frame`'s current command came from, or null if it has no
-/// location. Borrowed from the frame: valid only while it remains on the stack.
-export fn Zicl_EvalFrameSourceInfo(interp: *Interp, frame: u32) ?*const objects.Source.Info {
+/// Where eval frame `frame`'s current command came from. Borrowed from the
+/// frame: valid only while it remains on the stack. `file_name` is `ZICL_NONE`
+/// when there is no file, and line/column default to 1:1.
+export fn Zicl_EvalFrameSourceInfo(interp: *Interp, frame: u32) *const objects.Source.Info {
     assert(frame < interp.eval_frames.items.len);
-    return if (interp.eval_frames.items[frame].source_info) |*info| info else null;
+    return &interp.eval_frames.items[frame].source_info;
 }
 
 export fn Zicl_GetResult(interp: *Interp) Value {

@@ -48,8 +48,7 @@ pub fn appendCmd(interp: *Interp, args: []Shimmerable) !void {
             defer heap.global_gpa.free(appended);
             var pos: usize = 0;
             for (args[2..]) |arg| {
-                var buf: [350]u8 = undefined;
-                const item_bytes = arg.current().getStringWithBuffer(&buf) catch unreachable;
+                const item_bytes = try arg.current().getString();
                 @memcpy(appended[pos..][0..item_bytes.len], item_bytes);
                 pos += item_bytes.len;
             }

@@ -134,7 +134,7 @@ fn updateString(obj: *Object) !void {
 fn duplicate(src: *const Object) !*Object {
     const new_obj = try Object.newObjectUninitialized(Capability);
     errdefer new_obj.head.freeBacking();
-    try src.duplicateHeadOnto(new_obj.head);
+    try new_obj.head.initHeadBasedOn(src);
     new_obj.body.* = .{ .head = src.asTypeConst(Capability).?.head.takeReference() };
     return new_obj.head;
 }

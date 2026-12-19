@@ -1198,7 +1198,7 @@ pub fn setErrorStack(interp: *Interp) error{OutOfMemory}!void {
 /// Builds the stack trace as a flat list of {command file line column args}
 /// repeated once per call frame. The top (innermost) frame is emitted first.
 pub fn buildErrorStack(interp: *Interp) error{OutOfMemory}!Value {
-    var trace = try objects.List.newWithCapacity(&.{}, interp.eval_frames.items.len * 4);
+    var trace = try objects.List.newWithCapacity(&.{}, interp.eval_frames.items.len * 5);
     errdefer trace.asHead().dropReference();
 
     var last_call_frame_idx: ?u32 = null;
