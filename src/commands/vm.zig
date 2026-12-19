@@ -34,7 +34,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .type, .usage = "object", .min_args = 1, .max_args = 1 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     switch (subcommand) {
@@ -180,8 +180,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
                 .command => {
                     if (buffer[0] != '[') return interp.setErrorInterned("must start with [");
                     const token = tokenizer.nextCommandToken() catch |err| {
-                        try interp.setResultStringOwning(try Tokenizer.convertTokenizerError(heap.global_gpa, err));
-                        return error.EvalError;
+                        return interp.setErrorInterned(Tokenizer.getTokenizerError(err));
                     };
 
                     const token_value = try String.newValue(buffer[token.loc.start..token.loc.end]);
@@ -194,8 +193,7 @@ pub fn vmCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
                 .variable => {
                     if (buffer[0] != '$') return interp.setErrorInterned("must start with $");
                     const token = tokenizer.nextVariableToken() catch |err| {
-                        try interp.setResultStringOwning(try Tokenizer.convertTokenizerError(heap.global_gpa, err));
-                        return error.EvalError;
+                        return interp.setErrorInterned(Tokenizer.getTokenizerError(err));
                     };
 
                     const token_value = try String.newValue(buffer[token.loc.start..token.loc.end]);

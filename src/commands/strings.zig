@@ -141,7 +141,7 @@ pub fn stringCmd(interp: *Interp, args: []Shimmerable) !void {
         .{ .variant = .trimright, .usage = "string ?trimchars?", .min_args = 1, .max_args = 2 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: StringSubcommand = try interp.wrapError(&det, Parser.parse(&det, args));
 
     dispatchStringCmd(interp, subcommand, args[2..]) catch |err| switch (err) {
@@ -159,7 +159,7 @@ pub fn stringCmd(interp: *Interp, args: []Shimmerable) !void {
 
 /// Separate method so we can return error.WrongUsage, and have a subcommand-specific error message.
 fn dispatchStringCmd(interp: *Interp, subcommand: StringSubcommand, sub_args: []Shimmerable) !void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
 
     switch (subcommand) {
         .bytelength => {

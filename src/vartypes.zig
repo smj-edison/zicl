@@ -13,6 +13,7 @@ const IterHelper = objects.IterHelper;
 const Shimmerable = objects.Shimmerable;
 const ErrorDetails = objects.ErrorDetails;
 const Dictionary = objects.Dictionary;
+const String = objects.String;
 const allocPrintZ = objects.allocPrintZ;
 const Interp = @import("Interp.zig");
 
@@ -291,9 +292,7 @@ pub const VariableValue = union(enum) {
 };
 
 pub fn badVariableNameError(det: ?*ErrorDetails, name: []const u8) error{ OutOfMemory, BadVariableName } {
-    if (det) |details| details.* = .{
-        .message = try objects.allocPrintZ("bad variable name: \"{s}\"", .{name}),
-    };
+    if (det) |details| try details.setFormatted("bad variable name: \"{s}\"", .{name});
     return error.BadVariableName;
 }
 
@@ -524,7 +523,7 @@ fn dictSugarRead(
     return dictSugarReadInner(interp, det, call_frame_idx, dict_sugar, get_for_mutation) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadDict => {
-            if (det) |details| heap.global_gpa.free(details.message);
+            if (det) |details| details.clear();
             return badDictSugar(det, try dict_sugar.dict_name.getString());
         },
         error.LookupFailed => return error.LookupFailed,
@@ -584,7 +583,7 @@ fn dictSugarWrite(
     writeDictPath(interp, det, call_frame_idx, &dict_name, dict_sugar.dict_path.items, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadDict => {
-            if (det) |details| heap.global_gpa.free(details.message);
+            if (det) |details| details.clear();
             return badDictSugar(det, try dict_sugar.dict_name.getString());
         },
         error.LookupFailed => return error.LookupFailed,
@@ -656,10 +655,10 @@ pub fn setVariableUpvar(
         .normal => {
             if (name.current().asType(CachedLocalVar) != null) {
                 // Variable already exists.
-                if (det) |details| details.* = .{ .message = try allocPrintZ(
+                if (det) |details| try details.setFormatted(
                     "variable \"{s}\" already exists",
                     .{try name.current().getString()},
-                ) };
+                );
                 return error.VariableAlreadyExists;
             }
             // Else fall through, as we can shadow a lexical variable.
@@ -668,9 +667,7 @@ pub fn setVariableUpvar(
             // Fall through.
         },
         .dict_sugar => {
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("cannot create an upvar name that has dict sugar", .{}),
-            };
+            if (det) |details| details.setInterned("cannot create an upvar name that has dict sugar");
             return error.DictSugarInUpvarName;
         },
     }
@@ -685,9 +682,7 @@ pub fn setVariableUpvar(
                 // We'd create a circular reference at this point, since
                 // we managed to find ourselves when traversing the upvar
                 // chain. Obviously, we can't let this happen.
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("can't upvar from variable to itself", .{}),
-                };
+                if (det) |details| details.setInterned("can't upvar from variable to itself");
                 return error.CircularUpvar;
             }
 
@@ -760,9 +755,10 @@ pub fn unsetVariable(
 ) !void {
     switch (try ensureValidVariableType(interp, det, call_frame_idx, name)) {
         .not_found => {
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("can't unset \"{s}\": no such variable", .{try name.current().getString()}),
-            };
+            if (det) |details| try details.setFormatted(
+                "can't unset \"{s}\": no such variable",
+                .{try name.current().getString()},
+            );
             return error.VariableNotFound;
         },
         .dict_sugar => {
@@ -771,9 +767,10 @@ pub fn unsetVariable(
             defer dict_name_shim.discardChanges(); // Shouldn't happen in practice, since `dict_name` is threadlocal.
 
             const resolved_dict = try getVariableForMutation(interp, null, call_frame_idx, &dict_name_shim) orelse {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("can't unset \"{s}\": no such element in dictionary", .{try name.current().getString()}),
-                };
+                if (det) |details| try details.setFormatted(
+                    "can't unset \"{s}\": no such element in dictionary",
+                    .{try name.current().getString()},
+                );
                 return error.VariableNotFound;
             };
             const path = objects.ValueSliceContext{ .items = dict_sugar.dict_path.items };
@@ -786,10 +783,10 @@ pub fn unsetVariable(
                 };
                 if (!removed) {
                     // Didn't complete/didn't remove, so aborting the transaction is safe here.
-                    if (det) |details| details.* = .{ .message = try allocPrintZ(
+                    if (det) |details| try details.setFormatted(
                         "can't unset \"{s}\": no such element in dictionary",
                         .{try name.current().getString()},
-                    ) };
+                    );
                     return error.VariableNotFound;
                 }
                 return; // End transaction.
@@ -801,10 +798,10 @@ pub fn unsetVariable(
                     else => false,
                 };
                 if (!removed) {
-                    if (det) |details| details.* = .{ .message = try allocPrintZ(
+                    if (det) |details| try details.setFormatted(
                         "can't unset \"{s}\": no such element in dictionary",
                         .{try name.current().getString()},
-                    ) };
+                    );
                     return error.VariableNotFound;
                 }
                 try setVariable(interp, null, call_frame_idx, &dict_name_shim, duped.asHead().asValue());
@@ -830,26 +827,26 @@ pub fn unsetVariable(
         const call_frame = &interp.call_frames.items[call_frame_idx];
         const did_remove = try call_frame.variables.remove(name.current());
         if (!did_remove) {
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("can't unset \"{s}\": no such variable", .{try name.current().getString()}),
-            };
+            if (det) |details| try details.setFormatted(
+                "can't unset \"{s}\": no such variable",
+                .{try name.current().getString()},
+            );
             return error.VariableNotFound;
         }
         call_frame.call_epoch = interp.nextCallEpoch();
     } else if (name.current().asType(CachedLexicalVar)) |_| {
         // A lexical variable lives in a parent scope, not this frame's
         // variables table, so there's no local slot to remove.
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("can't unset \"{s}\": no such variable", .{try name.current().getString()}),
-        };
+        if (det) |details| try details.setFormatted(
+            "can't unset \"{s}\": no such variable",
+            .{try name.current().getString()},
+        );
         return error.VariableNotFound;
     } else unreachable;
 }
 
 fn badDictSugar(det: ?*ErrorDetails, variable_name: []const u8) error{ OutOfMemory, LookupFailed } {
-    if (det) |details| details.* = .{
-        .message = try allocPrintZ("variable \"{s}\" is not a valid dictionary", .{variable_name}),
-    };
+    if (det) |details| try details.setFormatted("variable \"{s}\" is not a valid dictionary", .{variable_name});
     return error.LookupFailed;
 }
 
@@ -915,9 +912,10 @@ pub fn getVariableTakingRefOrError(
     name: *Shimmerable,
 ) error{ VariableNotFound, OutOfMemory, LookupFailed, BadVariableName }!Value {
     return try getVariableTakingRef(interp, det, call_frame_idx, name) orelse {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("can't read \"{s}\": no such variable", .{try name.current().getString()}),
-        };
+        if (det) |details| try details.setFormatted(
+            "can't read \"{s}\": no such variable",
+            .{try name.current().getString()},
+        );
         return error.VariableNotFound;
     };
 }
@@ -929,9 +927,10 @@ pub fn getVariableForMutationOrError(
     name: *Shimmerable,
 ) error{ VariableNotFound, OutOfMemory, LookupFailed, BadVariableName }!Value {
     return try getVariableForMutation(interp, det, call_frame_idx, name) orelse {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("can't read \"{s}\": no such variable", .{try name.current().getString()}),
-        };
+        if (det) |details| try details.setFormatted(
+            "can't read \"{s}\": no such variable",
+            .{try name.current().getString()},
+        );
         return error.VariableNotFound;
     };
 }

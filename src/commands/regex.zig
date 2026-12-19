@@ -110,7 +110,7 @@ pub fn regexpCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
     if (opt_line or opt_linestop) compile_opts &= ~@as(u32, pcre2.PCRE2_DOTALL);
 
     const regexp_arg = &remaining[0];
-    var det: objects.ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const regexp = try interp.wrapError(&det, Regexp.shimmerFrom(&det, regexp_arg, compile_opts));
 
     const subject = try remaining[1].getString();
@@ -317,7 +317,7 @@ pub fn regsubCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
     if (opt_line or opt_linestop) compile_opts &= ~@as(u32, pcre2.PCRE2_DOTALL);
 
     const regexp_arg = &remaining[0];
-    var det: objects.ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const regexp = try interp.wrapError(&det, Regexp.shimmerFrom(&det, regexp_arg, compile_opts));
 
     const pattern_str = try regexp_arg.current().getString();

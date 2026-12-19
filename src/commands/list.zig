@@ -154,7 +154,7 @@ pub fn lindexCmd(interp: *Interp, args: []Shimmerable) !void {
 pub fn lrangeCmd(interp: *Interp, args: []Shimmerable) !void {
     const as_list = try interp.getList(&args[1]);
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const range = try interp.wrapError(&det, objects.Index.getRange(&det, as_list.items.len, &args[2], &args[3]));
 
     const result = try List.new(as_list.items[range.start..range.end]);
@@ -284,7 +284,7 @@ pub fn lsearchCmd(interp: *Interp, args: []Shimmerable) !void {
     const pattern_shim = &args[i + 1];
     const pattern_bytes = try pattern_shim.current().getString();
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     var compiled_regexp: ?*const regex.Regexp = null;
     if (mode == .regexp) {
         var compile_opts: u32 = pcre2.PCRE2_UTF | pcre2.PCRE2_UCP;

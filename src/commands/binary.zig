@@ -1090,7 +1090,7 @@ fn evalBoolModifier(
 ) !bool {
     var res = try scope.evalExpr(expr_val, initial_dict, bit_pos, buf_bytes);
     defer res.dropReference();
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try scope.interp.wrapError(&det, objects.Boolean.getFromValue(&det, res));
 }
 
@@ -1208,7 +1208,7 @@ fn invokeCustomCodec(
     defer call_shim.discardChanges();
     if (Dictionary.shimmerFrom(null, &call_shim)) |_| {
         const key = if (dir == .encode) interned_encode else interned_decode;
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         if (try interp.wrapError(&det, Dictionary.shimGetFollowingLinks(&det, &call_shim, key))) |method_val| {
             cmd_val = method_val.takeReference();
             cmd_owned = true;
@@ -1248,7 +1248,7 @@ fn invokeCustomCodec(
         if (new_self.asValue()) |updated_self| {
             var self_shim: Shimmerable = .{ .original = updated_self };
             defer self_shim.discardChanges();
-            var det: ErrorDetails = undefined;
+            var det: ErrorDetails = .init;
             const new_dict = try interp.wrapError(&det, self_shim.getMutable(Dictionary, &det));
             state_dict.*.asHead().dropReference();
             state_dict.* = new_dict;
@@ -2236,7 +2236,7 @@ fn initStateDict(interp: *Interp, state_var_opt: ?*Shimmerable, at_bit_opt: ?usi
             } else {
                 var shim: Shimmerable = .{ .original = existing };
                 defer shim.discardChanges();
-                var det: ErrorDetails = undefined;
+                var det: ErrorDetails = .init;
                 dict = try interp.wrapError(&det, shim.getMutable(Dictionary, &det));
             }
         } else {
@@ -2653,7 +2653,7 @@ fn binaryAppendCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
                 var sv_shim: Shimmerable = .{ .original = existing_sv };
                 defer sv_shim.discardChanges();
                 if (Dictionary.shimmerFrom(null, &sv_shim)) |_| {
-                    var det: ErrorDetails = undefined;
+                    var det: ErrorDetails = .init;
                     if (try interp.wrapError(&det, Dictionary.shimGetFollowingLinks(&det, &sv_shim, interned_cursor)) != null) {
                         has_cursor_in_state = true;
                     }
@@ -2774,7 +2774,7 @@ pub fn binaryCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .append, .usage = "?-at bit_offset? ?-state stateVar? ?-bitlength bit_len? ?-endian le|be? targetVar ?chunk ...?", .min_args = 1 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: BinarySubcommand = try interp.wrapError(&det, Parser.parse(&det, args));
 
     switch (subcommand) {

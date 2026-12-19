@@ -20,9 +20,34 @@ const Tokenizer = @import("Tokenizer.zig");
 // const expr_parse = @import("expr_parse.zig");
 
 pub const interned_tilde_parent = heap.InternedString.newValue("~parent");
-pub const ErrorDetails = struct {
-    message: [:0]u8,
-    index: ?u32 = null,
+pub const ErrorDetails = extern struct {
+    pub const init: ErrorDetails = .{ .message = .none };
+
+    message: OptionalValue,
+    /// `maxInt(u64)` is the sentinel for a null index.
+    index: u64 = std.math.maxInt(u64),
+
+    pub fn setValue(det: *ErrorDetails, val: Value) void {
+        assert(det.message.isNone());
+        det.message = val.asOptional();
+    }
+
+    pub fn clear(det: *ErrorDetails) void {
+        det.message.swapWithNone();
+        det.index = std.math.maxInt(u64);
+    }
+
+    pub fn setString(det: *ErrorDetails, bytes: []const u8) !void {
+        det.setValue(try String.newValue(bytes));
+    }
+
+    pub fn setFormatted(det: *ErrorDetails, comptime fmt: []const u8, args: anytype) !void {
+        det.setValue(try String.newFormattedValue(fmt, args));
+    }
+
+    pub fn setInterned(det: *ErrorDetails, interned: [:0]const u8) void {
+        det.setValue(heap.InternedString.newValue(interned));
+    }
 };
 
 /// If something is shimmered from `Shimmerable`, it's guaranteed not to
@@ -313,6 +338,10 @@ pub const String = struct {
         return new_obj.body;
     }
 
+    pub fn newFormattedValue(comptime fmt: []const u8, args: anytype) !Value {
+        return (try newFormatted(fmt, args)).asHead().asValue();
+    }
+
     pub fn newFromEscaped(escaped: []const u8) !*String {
         // Unescaped will be equal or shorter than escaped version (including null).
         var unescaped = try heap.global_gpa.alloc(u8, escaped.len + 1);
@@ -565,25 +594,17 @@ pub const HashReference = struct {
 
         const bytes = try shim.current().getString();
         const hash = hashutil.parseHashReference(bytes) orelse {
-            if (det) |details| details.* = .{
-                .message = try std.fmt.allocPrintSentinel(
-                    heap.global_gpa,
-                    "expected a hash reference like \"blake3.<hash>~\" in \"{s}\".",
-                    .{bytes},
-                    0,
-                ),
-            };
+            if (det) |details| try details.setFormatted(
+                "expected a hash reference like \"blake3.<hash>~\" in \"{s}\".",
+                .{bytes},
+            );
             return error.NotHashReference;
         };
         const target = heap.registered_hashes.getAndTakeReference(hash) orelse {
-            if (det) |details| details.* = .{
-                .message = try std.fmt.allocPrintSentinel(
-                    heap.global_gpa,
-                    "could not find value for hash reference {s}",
-                    .{bytes},
-                    0,
-                ),
-            };
+            if (det) |details| try details.setFormatted(
+                "could not find value for hash reference {s}",
+                .{bytes},
+            );
             return error.HashLookupFailed;
         };
         errdefer target.dropReference();
@@ -713,14 +734,10 @@ pub const Index = struct {
 
     /// Sets the details to a bad index message, and returns error.BadIndex.
     fn badIndexError(det: ?*ErrorDetails, bytes: []const u8) error{ OutOfMemory, BadIndex } {
-        if (det) |details| details.* = .{
-            .message = try std.fmt.allocPrintSentinel(
-                heap.global_gpa,
-                "bad index \"{s}\": must be intexpr or end?[+-]intexpr?",
-                .{bytes},
-                0,
-            ),
-        };
+        if (det) |details| try details.setFormatted(
+            "bad index \"{s}\": must be intexpr or end?[+-]intexpr?",
+            .{bytes},
+        );
 
         return error.BadIndex;
     }
@@ -847,9 +864,7 @@ pub const Float = struct {
         if (std.fmt.parseFloat(f64, bytes)) |parsed| {
             return parsed;
         } else |_| {
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("expected float but got \"{s}\"", .{bytes}),
-            };
+            if (det) |details| try details.setFormatted("expected float but got \"{s}\"", .{bytes});
             return error.BadFloat;
         }
     }
@@ -937,16 +952,12 @@ pub const Integer = struct {
     }
 
     pub fn overflowErrorString(det: ?*ErrorDetails, rendered_int: []const u8) error{ OutOfMemory, IntegerOverflow } {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("integer value \"{s}\" too big to be represented", .{rendered_int}),
-        };
+        if (det) |details| try details.setFormatted("integer value \"{s}\" too big to be represented", .{rendered_int});
         return error.IntegerOverflow;
     }
 
     pub fn overflowError(IntType: type, det: ?*ErrorDetails, rendered_int: IntType) error{ OutOfMemory, IntegerOverflow } {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("integer value \"{}\" too big to be represented", .{rendered_int}),
-        };
+        if (det) |details| try details.setFormatted("integer value \"{}\" too big to be represented", .{rendered_int});
         return error.IntegerOverflow;
     }
 
@@ -955,9 +966,7 @@ pub const Integer = struct {
             return integer;
         } else |err| switch (err) {
             error.InvalidCharacter => {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("expected integer but got \"{s}\"", .{bytes}),
-                };
+                if (det) |details| try details.setFormatted("expected integer but got \"{s}\"", .{bytes});
                 return error.BadInteger;
             },
             error.Overflow => {
@@ -974,9 +983,10 @@ pub const Integer = struct {
     pub fn shimmerFrom(det: ?*ErrorDetails, shim: *Shimmerable) !i64 {
         if (asInt(shim.current())) |int| return int;
         if (Float.asFloat(shim.current())) |_| {
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("expected integer but got \"{s}\"", .{try shim.current().getString()}),
-            };
+            if (det) |details| try details.setFormatted(
+                "expected integer but got \"{s}\"",
+                .{try shim.current().getString()},
+            );
             return error.BadInteger;
         }
 
@@ -1064,14 +1074,15 @@ pub const Number = union(enum) {
 };
 
 /// Enum names joined by ", "
-pub fn enumNames(comptime E: type, comptime joiner: []const u8) []const u8 {
+pub fn enumNames(comptime E: type, comptime joiner: []const u8) [:0]const u8 {
     return comptime blk: {
         var result: []const u8 = @tagName(std.enums.values(E)[0]);
         for (std.enums.values(E)[1..]) |value| {
             result = &(result[0..].* ++ joiner[0..].* ++ @tagName(value).*);
         }
+        result = &(result[0..].* ++ .{@as(u8, 0)});
 
-        break :blk result;
+        break :blk result[0..(result.len - 1) :0];
     };
 }
 
@@ -1127,9 +1138,7 @@ pub fn EnumConstructor(comptime E: type, include_numbers: bool) type {
                 as_self.variant = variant;
                 return as_self;
             } else {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("bad {s} \"{s}\": must be {s}", .{ enum_name, bytes, names }),
-                };
+                if (det) |details| try details.setFormatted("bad {s} \"{s}\": must be {s}", .{ enum_name, bytes, names });
                 return error.BadEnumVariant;
             }
         }
@@ -1192,12 +1201,10 @@ test "tcl enum" {
     working.discardChanges();
 }
 
-fn generateSubcommandUsage(comptime E: type, args: []Shimmerable) ![:0]u8 {
-    return try std.fmt.allocPrintSentinel(
-        heap.global_gpa,
+fn generateSubcommandUsage(comptime E: type, args: []Shimmerable) !Value {
+    return try String.newFormattedValue(
         "Usage: \"{s} command ... \", where command is one of: {s}",
         .{ try args[0].current().getString(), enumNames(E, ", ") },
-        0,
     );
 }
 
@@ -1239,12 +1246,10 @@ pub fn SubcommandParser(
         pub fn parse(det: ?*ErrorDetails, args: []Shimmerable) !E {
             if (args.len < 2) {
                 const bytes = try args[0].current().getString();
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ(
-                        \\wrong # args: should be "{s} command ..."
-                        \\Use "{s} -help ?command?" for help
-                    , .{ bytes, bytes }),
-                };
+                if (det) |details| try details.setFormatted(
+                    \\wrong # args: should be "{s} command ..."
+                    \\Use "{s} -help ?command?" for help
+                , .{ bytes, bytes });
                 return error.WrongUsage;
             }
 
@@ -1255,14 +1260,14 @@ pub fn SubcommandParser(
                     // Generate help for a specific subcommand, if the subcommand exists.
                     if (NameToEnum.get(null, subcommand_queried)) |val| {
                         const subcommand = EnumToSubcommand.get(val);
-                        if (det) |details| details.* = .{ .message = try allocPrintZ(
+                        if (det) |details| try details.setFormatted(
                             "Usage: \"{s} {s} {s}\"",
                             .{
                                 try args[0].current().getString(),
                                 try subcommand_queried.current().getString(),
                                 subcommand.usage,
                             },
-                        ) };
+                        );
                         return error.UsageHelp;
                     } else |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
@@ -1271,12 +1276,12 @@ pub fn SubcommandParser(
                         },
                     }
                 }
-                if (det) |details| details.* = .{ .message = try generateSubcommandUsage(E, args) };
+                if (det) |details| details.setValue(try generateSubcommandUsage(E, args));
                 return error.UsageHelp;
             }
 
             if (try args[1].current().equalsString("-commands")) {
-                if (det) |details| details.* = .{ .message = try heap.global_gpa.dupeSentinel(u8, space_joined_names, 0) };
+                if (det) |details| details.setInterned(space_joined_names);
                 return error.UsageHelp;
             }
 
@@ -1284,14 +1289,14 @@ pub fn SubcommandParser(
             const subcommand_enum = NameToEnum.get(null, subcommand_name) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadEnumVariant => {
-                    if (det) |details| details.* = .{ .message = try allocPrintZ(
+                    if (det) |details| try details.setFormatted(
                         "{s}, unknown command \"{s}\": should be {s}",
                         .{
                             try args[0].current().getString(),
                             try args[1].current().getString(),
                             space_joined_names,
                         },
-                    ) };
+                    );
                     return error.WrongUsage;
                 },
             };
@@ -1305,9 +1310,7 @@ pub fn SubcommandParser(
                 break :blk true;
             };
             if (!correct_arg_count) {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("wrong # args: should be \"{s}\"", .{subcommand.usage}),
-                };
+                if (det) |details| try details.setFormatted("wrong # args: should be \"{s}\"", .{subcommand.usage});
                 return error.WrongUsage;
             }
 
@@ -1354,9 +1357,7 @@ pub const Boolean = struct {
             return false;
         }
 
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("expected boolean but got \"{s}\"", .{bytes}),
-        };
+        if (det) |details| try details.setFormatted("expected boolean but got \"{s}\"", .{bytes});
         return error.BadBoolean;
     }
 
@@ -1571,9 +1572,7 @@ pub const List = struct {
         assert(indexes.len > 0);
 
         const index = list.resolveIndex((try Index.shimmerFrom(det, &indexes[0])).*) orelse {
-            if (det) |details| details.* = .{
-                .message = try allocPrintZ("list index out of range", .{}),
-            };
+            if (det) |details| details.setInterned("list index out of range");
             return error.BadIndex;
         };
 
@@ -1636,7 +1635,11 @@ pub const List = struct {
 
         while (true) {
             const next_token = parser.nextListToken() catch |err| {
-                if (det) |details| details.* = .{ .message = try Tokenizer.convertTokenizerError(heap.global_gpa, err) };
+                if (det) |details| {
+                    const err_str = Tokenizer.getTokenizerError(err);
+                    details.setValue(heap.InternedString.newValue(err_str));
+                    if (parser.error_details) |parser_details| details.index = parser_details.index;
+                }
                 return error.BadList;
             };
             switch (next_token.tag) {
@@ -1739,7 +1742,7 @@ fn testLists(ta: std.mem.Allocator) !void {
     try heap.testStart(ta, null);
     defer heap.testFinish();
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
 
     // Simple case: two objects in a list
     const obj1 = try String.newValue("object 1");
@@ -1903,10 +1906,10 @@ pub const Dictionary = struct {
         };
         // A dict needs an even number of elements.
         if (list.items.len % 2 != 0) {
-            if (det) |details| details.* = .{ .message = try allocPrintZ(
+            if (det) |details| try details.setFormatted(
                 "Missing value to go with key when converting \"{s}\" to a dictionary.",
                 .{try shim.current().getString()},
-            ) };
+            );
             return error.BadDict;
         }
 
@@ -1926,9 +1929,7 @@ pub const Dictionary = struct {
     }
 
     pub fn keyNotFoundError(det: ?*ErrorDetails, key: Value) error{ OutOfMemory, KeyNotFound } {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("could not find value for key \"{s}\"", .{try key.getString()}),
-        };
+        if (det) |details| try details.setFormatted("could not find value for key \"{s}\"", .{try key.getString()});
         return error.KeyNotFound;
     }
 
@@ -2451,10 +2452,10 @@ pub const Dictionary = struct {
                 return did_remove; // Finish transaction.
             }
         } else {
-            if (det) |details| details.* = .{ .message = try allocPrintZ(
+            if (det) |details| try details.setFormatted(
                 "key \"{s}\" not known in dictionary \"{s}\"",
                 .{ try context.get(0).getString(), try dict.asHead().getString() },
-            ) };
+            );
             return error.PathNonexistent;
         }
     }
@@ -2614,7 +2615,7 @@ fn testDicts(ta: std.mem.Allocator) !void {
     try heap.testStart(ta, null);
     defer heap.testFinish();
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
 
     const key_foo = try String.newValue("foo");
     defer key_foo.dropReference();

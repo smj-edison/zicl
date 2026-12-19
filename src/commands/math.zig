@@ -23,7 +23,7 @@ fn addMulHelper(interp: *Interp, args: []Shimmerable, comptime operator: enum { 
                 error.BadInteger => break :not_all_ints,
                 error.IntegerOverflow => {
                     // Capture the error.
-                    var det: ErrorDetails = undefined;
+                    var det: ErrorDetails = .init;
                     _ = try interp.wrapError(&det, Integer.shimmerFrom(&det, &args[i]));
                     unreachable;
                 },
@@ -50,7 +50,7 @@ fn addMulHelper(interp: *Interp, args: []Shimmerable, comptime operator: enum { 
     var result: f64 = 0;
 
     for (1..args.len) |i| {
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         const operand: f64 = (try interp.wrapError(&det, Number.getAsIntOrFloat(&det, &args[i]))).asFloat();
 
         result = switch (operator) {
@@ -66,7 +66,7 @@ fn subDivHelper(interp: *Interp, args: []Shimmerable, comptime operator: enum { 
     if (args.len == 2) {
         // The arity = 2 case is different. For `[- x]` it returns `-x`,
         // while `[/ x]` returns `1/x`.
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         const value = try interp.wrapError(&det, objects.Number.getAsIntOrFloat(&det, &args[1]));
 
         switch (operator) {
@@ -114,7 +114,7 @@ fn subDivHelper(interp: *Interp, args: []Shimmerable, comptime operator: enum { 
                 error.BadInteger => break :not_all_ints,
                 error.IntegerOverflow => {
                     // Capture the error.
-                    var det: ErrorDetails = undefined;
+                    var det: ErrorDetails = .init;
                     _ = try interp.wrapError(&det, Integer.shimmerFrom(&det, &args[i]));
                     unreachable;
                 },
@@ -145,7 +145,7 @@ fn subDivHelper(interp: *Interp, args: []Shimmerable, comptime operator: enum { 
     var result: f64 = 0;
 
     for (1..args.len) |i| {
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         const operand: f64 = (try interp.wrapError(&det, Number.getAsIntOrFloat(&det, &args[i]))).asFloat();
 
         if (i == 1) {

@@ -204,7 +204,7 @@ fn parseRedirectionPayload(
             } else {
                 // Parse it as a capability.
                 const cap = try interp.getCapability(payload);
-                var det: ErrorDetails = undefined;
+                var det: ErrorDetails = .init;
                 const backing = try interp.wrapError(&det, cap.getBacking(capabilities.File.Backing, &det));
                 // We now call `takeReference` to own the capability independently of the
                 // shimmered value. Note we don't need to mark it as in-flight, as
@@ -412,7 +412,7 @@ fn parseStages(interp: *Interp, environ: *const std.process.Environ.Map, args: [
                     .file_cap_close, .file_cap_no_close => |cap| {
                         // Capability may have closed here since the user can provide us with an externally
                         // managed capability. TODO don't just use "<unknown>".
-                        var det: ErrorDetails = undefined;
+                        var det: ErrorDetails = .init;
                         cap.head.markInFlight() catch return interp.wrapError(&det, Capability.staleError(&det, "<unknown>"));
                         _ = cap.head.takeReference();
 
@@ -919,7 +919,7 @@ pub fn execCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         process_capability.asHead().dropReference();
     }
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const backing = try interp.wrapError(&det, process_capability.getBacking(Process.Backing, &det));
     defer backing.head.dropInFlight();
     const body = &backing.body;
@@ -940,7 +940,7 @@ pub fn waitCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
     }
     if (rest.len < 1) return interp.setErrorInterned("expected a process");
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const cap = try interp.wrapError(&det, Capability.shimmerFrom(&det, &rest[0]));
     const backing = try interp.wrapError(&det, cap.getBacking(Process.Backing, &det));
     defer backing.head.dropInFlight();
@@ -970,7 +970,7 @@ pub fn pidCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         return;
     }
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const cap = try interp.wrapError(&det, Capability.shimmerFrom(&det, &args[1]));
     const backing = try interp.wrapError(&det, cap.getBacking(Process.Backing, &det));
     defer backing.head.dropInFlight();

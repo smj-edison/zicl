@@ -51,7 +51,7 @@ pub fn errorinfoCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
 
 /// [close], closes a capability.
 pub fn closeCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const cap = try interp.wrapError(&det, common.Capability.shimmerFrom(&det, &args[1]));
     @constCast(cap).close();
 }

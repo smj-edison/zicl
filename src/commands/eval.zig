@@ -77,7 +77,7 @@ pub fn uplevelCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
     if (args.len - script_start < 1) return error.WrongUsage;
 
     const current_frame = interp.callFrameIdx();
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const target_frame = try interp.wrapError(&det, interp.getRelativeCallFrame(&det, current_frame, levels_up));
 
     const script = if (args.len - script_start == 1)
@@ -144,7 +144,7 @@ pub fn letrecCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .new, .usage = "scope", .min_args = 1, .max_args = 1 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     _ = try interp.getDict(&args[2]);
@@ -229,7 +229,7 @@ fn closureHelper(interp: *Interp, args: []Shimmerable, mode: enum { function, me
     const new_closure = blk: {
         // Shimmer to list via the interp helper, which handles the case where
         // the handle can't be shimmered in place.
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         const args_as_list = try interp.wrapError(&det, objects.List.shimmerFrom(&det, arglist));
         var parsed_args: evaltypes.Closure.ParsedArgList = try interp.wrapError(&det, evaltypes.Closure.parseArgList(&det, args_as_list));
         defer parsed_args.deinit();
@@ -1694,7 +1694,7 @@ fn testExprComparisonIsStrict(ta: std.mem.Allocator) !void {
     try interp.testExpectScriptResult("true", "expr {2 > 1}");
 }
 
-test "expr comparisons stay strictly numeric, no implicit casting" {
+test "expr comparison is strict" {
     try memutil.checkAllocationFailures(.exhaustive, testExprComparisonIsStrict, .{});
 }
 

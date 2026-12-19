@@ -18,6 +18,7 @@ const IterHelper = objects.IterHelper;
 const allocPrintZ = objects.allocPrintZ;
 const Shimmerable = objects.Shimmerable;
 const ErrorDetails = objects.ErrorDetails;
+const String = objects.String;
 const division_by_zero_message = objects.Number.division_by_zero_message;
 const negative_denom_message = objects.Number.negative_denom_message;
 const Interp = @import("Interp.zig");
@@ -243,10 +244,9 @@ pub const ParsedScript = struct {
                 }
             } else |err| {
                 if (det) |details| {
-                    details.* = .{ .message = try Tokenizer.convertTokenizerError(heap.global_gpa, err) };
-                    if (parser.error_details) |parser_details| {
-                        details.index = parser_details.index;
-                    }
+                    const err_str = Tokenizer.getTokenizerError(err);
+                    details.setValue(heap.InternedString.newValue(err_str));
+                    if (parser.error_details) |parser_details| details.index = parser_details.index;
                 }
                 return err;
             }
@@ -428,7 +428,8 @@ pub const Substitution = struct {
         while (true) {
             const next_token = parser.nextSubstToken(flags) catch |err| {
                 if (det) |details| {
-                    details.* = .{ .message = try Tokenizer.convertTokenizerError(heap.global_gpa, err) };
+                    const err_str = Tokenizer.getTokenizerError(err);
+                    details.setValue(heap.InternedString.newValue(err_str));
                     if (parser.error_details) |parser_details| details.index = parser_details.index;
                 }
                 return err;
@@ -497,19 +498,16 @@ pub const Expression = struct {
                 if (token.tag == .end_of_file) break;
             } else |err| {
                 if (det) |details| {
-                    details.* = .{ .message = try Tokenizer.convertTokenizerError(heap.global_gpa, err) };
-                    if (tokenizer.error_details) |parser_details| {
-                        details.index = parser_details.index;
-                    }
+                    const err_str = Tokenizer.getTokenizerError(err);
+                    details.setValue(heap.InternedString.newValue(err_str));
+                    if (tokenizer.error_details) |parser_details| details.index = parser_details.index;
                 }
                 return error.ParseError;
             }
         }
 
         if (tokens.len == 0) {
-            if (det) |details| details.* = .{
-                .message = try heap.global_gpa.dupeSentinel(u8, "empty expression", 0),
-            };
+            if (det) |details| details.setValue(heap.InternedString.newValue("empty expression"));
             return error.ParseError;
         }
 
@@ -525,10 +523,12 @@ pub const Expression = struct {
                     const err_details = parser.err.?;
                     parser.renderError(err_details, &aw.writer) catch return error.OutOfMemory;
 
-                    details.* = .{
-                        .message = try aw.toOwnedSliceSentinel(0),
-                        .index = err_details.sourceIndex(&parser),
-                    };
+                    const slice = try aw.toOwnedSliceSentinel(0);
+                    errdefer heap.global_gpa.free(slice);
+                    const message = try String.newOwning(slice);
+
+                    details.setValue(message.asHead().asValue());
+                    details.index = err_details.sourceIndex(&parser);
                 }
                 return error.ParseError;
             },
@@ -540,7 +540,7 @@ pub const Expression = struct {
     }
 
     fn evalBinaryOperatorInteger(interp: *Interp, oper: expr_parse.Node.Tag, lhs: i64, rhs: i64) !i64 {
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         return switch (oper) {
             .mul => blk: {
                 break :blk std.math.mul(i64, lhs, rhs) catch {
@@ -940,7 +940,7 @@ pub const Expression = struct {
                     .integer => |int| blk: {
                         const abs_val: u64 = @abs(int);
                         if (abs_val > @as(u64, @intCast(std.math.maxInt(i64)))) {
-                            var det: ErrorDetails = undefined;
+                            var det: ErrorDetails = .init;
                             return interp.wrapError(&det, objects.Integer.overflowError(u64, &det, abs_val));
                         }
                         break :blk objects.Integer.new(@intCast(abs_val));
@@ -1164,9 +1164,7 @@ pub const Closure = struct {
     };
 
     fn notValidFunction(det: ?*ErrorDetails, bytes: []const u8) error{ OutOfMemory, BadClosure } {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("not a valid function: \"{s}\"", .{bytes}),
-        };
+        if (det) |details| try details.setFormatted("not a valid function: \"{s}\"", .{bytes});
         return error.BadClosure;
     }
 
@@ -1299,9 +1297,7 @@ pub const Closure = struct {
         var args_parameter_found = false;
         for (0..args.items.len) |i| {
             if (args_parameter_found) {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("parameter after 'args' not allowed", .{}),
-                };
+                if (det) |details| try details.setFormatted("parameter after 'args' not allowed", .{});
                 return error.BadClosure;
             }
 
@@ -1310,31 +1306,27 @@ pub const Closure = struct {
             const arg_as_list = objects.List.shimmerFrom(null, &arg_shim) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    if (det) |details| details.* = .{ .message = try allocPrintZ(
+                    if (det) |details| try details.setFormatted(
                         "malformed argument name \"{s}\"",
                         .{try arg_shim.current().getString()},
-                    ) };
+                    );
                     return error.BadClosure;
                 },
             };
 
             if (arg_as_list.items.len == 0) {
-                if (det) |details| details.* = .{
-                    .message = try allocPrintZ("argument with no name", .{}),
-                };
+                if (det) |details| details.setInterned("argument with no name");
                 return error.BadClosure;
             } else if (arg_as_list.items.len > 2) {
-                if (det) |details| details.* = .{ .message = try allocPrintZ(
+                if (det) |details| try details.setFormatted(
                     "too many fields in argument specifier \"{s}\"",
                     .{try arg_shim.current().getString()},
-                ) };
+                );
                 return error.BadClosure;
             } else if (arg_as_list.items.len == 2) {
                 // Optional parameter.
                 if (try arg_as_list.items[0].equalsString("args")) {
-                    if (det) |details| details.* = .{
-                        .message = try allocPrintZ("\"args\" must be a required parameter", .{}),
-                    };
+                    if (det) |details| try details.setFormatted("\"args\" must be a required parameter", .{});
                     return error.BadClosure;
                 }
 
@@ -1349,9 +1341,7 @@ pub const Closure = struct {
                 arg_names.appendAssumeCapacity(arg_as_list.items[0].takeReference());
             } else {
                 if (optional_values.items.len > 0) {
-                    if (det) |details| details.* = .{
-                        .message = try allocPrintZ("required parameter after optional parameter not allowed", .{}),
-                    };
+                    if (det) |details| try details.setFormatted("required parameter after optional parameter not allowed", .{});
                     return error.BadClosure;
                 }
 
@@ -1553,9 +1543,7 @@ pub const Letrec = struct {
     }
 
     fn badLetrec(det: ?*ErrorDetails, bytes: []const u8) error{ OutOfMemory, BadLetrec } {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("not a valid letrec: \"{s}\"", .{bytes}),
-        };
+        if (det) |details| try details.setFormatted("not a valid letrec: \"{s}\"", .{bytes});
         return error.BadLetrec;
     }
 
@@ -1713,7 +1701,7 @@ fn testEvaluableParentPtr(ta: std.mem.Allocator) !void {
     const s = try objects.String.newValue("1 + 2");
     defer s.dropReference();
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const script = try ParsedScript.parse(&det, s);
     defer script.asHead().dropReference();
     try testing.expectEqual(script, script.asHead().asType(ParsedScript).?);

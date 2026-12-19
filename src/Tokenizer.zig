@@ -1146,18 +1146,18 @@ pub fn nextNumberToken(self: *Tokenizer) !Token {
     }
 }
 
-pub fn convertTokenizerError(gpa: std.mem.Allocator, err: Tokenizer.Error) error{OutOfMemory}![:0]u8 {
+pub fn getTokenizerError(err: Tokenizer.Error) [:0]const u8 {
     return switch (err) {
-        error.CharactersAfterCloseBrace => try gpa.dupeSentinel(u8, "extra characters after close-brace", 0),
-        error.MissingCloseBrace => try gpa.dupeSentinel(u8, "missing close-brace", 0),
-        error.MissingCloseBracket => try gpa.dupeSentinel(u8, "unmatched \"[\"", 0),
-        error.MissingCloseQuote => try gpa.dupeSentinel(u8, "missing quote", 0),
-        error.MissingCloseParen => try gpa.dupeSentinel(u8, "unmatched \"(\"", 0),
-        error.TrailingBackslash => try gpa.dupeSentinel(u8, "no character after \\", 0),
-        error.FunctionMissingParentheses => try gpa.dupeSentinel(u8, "function missing parentheses", 0),
-        error.NotOperator => try gpa.dupeSentinel(u8, "not operator", 0),
-        error.NotNumber => try gpa.dupeSentinel(u8, "not number", 0),
-        error.NotVariable => try gpa.dupeSentinel(u8, "not variable", 0),
+        error.CharactersAfterCloseBrace => "extra characters after close-brace",
+        error.MissingCloseBrace => "missing close-brace",
+        error.MissingCloseBracket => "unmatched \"[\"",
+        error.MissingCloseQuote => "missing quote",
+        error.MissingCloseParen => "unmatched \"(\"",
+        error.TrailingBackslash => "no character after \\",
+        error.FunctionMissingParentheses => "function missing parentheses",
+        error.NotOperator => "not operator",
+        error.NotNumber => "not number",
+        error.NotVariable => "not variable",
     };
 }
 

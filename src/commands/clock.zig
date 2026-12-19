@@ -234,7 +234,7 @@ pub fn clockCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .seconds, .usage = "", .min_args = 0, .max_args = 0 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     switch (subcommand) {

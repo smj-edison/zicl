@@ -197,14 +197,14 @@ fn assertWrappable(ResultType: type) void {
 
 /// Used to convert from an object error to an interpreter error (e.g. putting
 /// it in the interpreter result, instead of det)
-pub fn wrapError(interp: *Interp, det: *ErrorDetails, result: anytype) wrapErrorDetailsReturnType(@TypeOf(result)) {
+pub fn wrapError(interp: *Interp, det: ?*ErrorDetails, result: anytype) wrapErrorDetailsReturnType(@TypeOf(result)) {
     comptime assertWrappable(@TypeOf(result));
 
     if (comptime std.meta.activeTag(@typeInfo(@TypeOf(result))) == .error_set) {
         if (result == error.OutOfMemory) {
             return error.OutOfMemory;
         } else {
-            try interp.setResultStringOwning(det.message);
+            if (det) |details| interp.setResultOwning(details.message.asValue().?);
             return error.EvalError;
         }
     }
@@ -213,7 +213,7 @@ pub fn wrapError(interp: *Interp, det: *ErrorDetails, result: anytype) wrapError
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             // This error should have error details, if it's not OOM.
-            try interp.setResultStringOwning(det.message);
+            if (det) |details| interp.setResultOwning(details.message.asValue().?);
             return error.EvalError;
         },
     };
@@ -426,7 +426,7 @@ pub fn setErrorString(interp: *Interp, bytes: []const u8) error{ OutOfMemory, Ev
 }
 
 /// Bytes must live for the duration of the program.
-pub fn setErrorInterned(interp: *Interp, comptime bytes: [:0]const u8) error{EvalError} {
+pub fn setErrorInterned(interp: *Interp, bytes: [:0]const u8) error{EvalError} {
     interp.setResult(heap.InternedString.newValue(bytes));
     return error.EvalError;
 }
@@ -605,15 +605,13 @@ pub fn getRelativeCallFrame(
 ) error{ OutOfMemory, OutOfBounds, BehindFence }!u32 {
     const from_level = interp.call_frames.items[from].level;
     if (levels_up > from_level) {
-        if (det) |details| details.* = .{ .message = try allocPrintZ("bad level", .{}) };
+        if (det) |details| try details.setFormatted("bad level", .{});
         return error.OutOfBounds;
     }
 
     const target_level = from_level - levels_up;
     if (target_level < interp.call_frame_fence) {
-        if (det) |details| details.* = .{
-            .message = try allocPrintZ("bad level: level {} is behind a call frame fence", .{target_level}),
-        };
+        if (det) |details| try details.setFormatted("bad level: level {} is behind a call frame fence", .{target_level});
         return error.BehindFence;
     }
 
@@ -863,7 +861,7 @@ pub fn getScript(interp: *Interp, value: Value) !*ParsedScript {
     if (interp.eval_cache.get(key)) |cached| {
         return cached.takeReference().asType(ParsedScript).?;
     }
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const new_script = try interp.wrapError(&det, ParsedScript.parse(&det, value));
     const head = new_script.asHead();
     if (interp.eval_cache.put(key, head)) |ejected| ejected.dropReference();
@@ -876,7 +874,7 @@ pub fn getSubstitution(interp: *Interp, value: Value, flags: Tokenizer.SubstFlag
     if (interp.eval_cache.get(key)) |cached| {
         return cached.takeReference().asType(Substitution).?;
     }
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const new_subst = try interp.wrapError(&det, Substitution.parse(&det, value, flags));
     const head = new_subst.asHead();
     if (interp.eval_cache.put(key, head)) |ejected| ejected.dropReference();
@@ -889,7 +887,7 @@ pub fn getExpression(interp: *Interp, value: Value) !*Expression {
     if (interp.eval_cache.get(key)) |cached| {
         return cached.takeReference().asType(Expression).?;
     }
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const new_expr = try interp.wrapError(&det, Expression.parse(&det, value));
     const head = new_expr.asHead();
     if (interp.eval_cache.put(key, head)) |ejected| ejected.dropReference();
@@ -900,7 +898,7 @@ pub fn getExpression(interp: *Interp, value: Value) !*Expression {
 /// Shimmers `shim` to a `Closure` and returns it referenced. The caller owns
 /// the reference and must drop it (directly, or via `CommandVariant.deinit()`).
 pub fn getClosure(interp: *Interp, shim: *Shimmerable, can_be_method: bool) !*Closure {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const closure = try interp.wrapError(&det, Closure.shimmerFrom(&det, shim));
 
     if (!can_be_method and closure.content.is_method) {
@@ -936,7 +934,7 @@ pub const CommandVariant = union(enum) {
 /// References the closure in the case of letrec and closure. Use `CommandVariant.deinit()` for
 /// proper cleanup in all cases.
 pub fn getCommandFromValue(interp: *Interp, shim: *Shimmerable, can_be_method: bool) !CommandVariant {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
 
     if (shim.current().asType(CachedNativeCommand)) |cached_fn| {
         if (cached_fn.command_epoch == interp.global_procedure_epoch) {
@@ -1177,7 +1175,7 @@ test "eval expression" {
 pub fn getBoolFromExpression(interp: *Interp, value: Value) !bool {
     var expr_result = try interp.evalExpression(value);
     defer expr_result.dropReference();
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, objects.Boolean.getFromValue(&det, expr_result));
 }
 
@@ -1288,7 +1286,7 @@ fn getCommandAndSelfParam(interp: *Interp, args: []Shimmerable) !struct { comman
 
         var dict_shim: Shimmerable = .{ .original = dict_resolved.? };
         defer dict_shim.discardChanges();
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         const maybe_self: ?Value = try interp.wrapError(&det, Dictionary.getRecursively(&det, &dict_shim, method_ctx));
         if (dict_shim.shimmered.asValue()) |new_dict| {
             var dict_name: Shimmerable = .{ .original = dict_sugar.dict_name };
@@ -1370,7 +1368,7 @@ pub fn invokeCommandMaybeMethod(
         }
 
         const path = as_dict_sugar.dict_path.items;
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         try interp.wrapError(&det, vartypes.writeDictPath(interp, &det, call_frame, &dict_name, path[0 .. path.len - 1], updated_self.asValue().?));
     }
 }
@@ -1846,22 +1844,22 @@ pub fn deinit(interp: *Interp) void {
 
 // Export various utility functions with a nicer interface.
 pub fn integerOverflowError(interp: *Interp, IntType: type, rendered_int: IntType) error{ OutOfMemory, EvalError } {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return interp.wrapError(&det, objects.Integer.overflowError(IntType, &det, rendered_int));
 }
 
 pub fn staleCapabilityError(interp: *Interp, bytes: []const u8) error{ OutOfMemory, EvalError } {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return interp.wrapError(&det, Capability.staleError(&det, bytes));
 }
 
 pub fn asMutableInPlace(interp: *Interp, T: type, value: Value) !?*T {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return interp.wrapError(&det, value.asMutableInPlace(T, &det));
 }
 
 pub fn duplicateAsType(interp: *Interp, T: type, value: Value) !*T {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return interp.wrapError(&det, value.duplicateAsType(T, &det));
 }
 
@@ -1871,7 +1869,7 @@ pub fn wrapShimmerFn(
     wb: *Shimmerable,
     to_call: fn (?*ErrorDetails, *Shimmerable) anyerror!ReturnType,
 ) !ReturnType {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try wrapError(interp, &det, to_call(&det, wb));
 }
 
@@ -1882,7 +1880,7 @@ pub fn wrapShimmerInPlaceFn(
     to_call: fn (?*ErrorDetails, *Shimmerable) anyerror!ReturnType,
 ) !ReturnType {
     var ref_wb: Shimmerable = .{ .original = ref.* };
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const result = try wrapError(interp, &det, to_call(&det, &ref_wb));
     ref.* = ref_wb.consume();
     return result;
@@ -1902,7 +1900,7 @@ pub fn getFloat(interp: *Interp, shim: *Shimmerable) !f64 {
 
 pub fn getIntOrFloatInPlace(interp: *Interp, ref: *Value) !objects.Number {
     var ref_shim: Shimmerable = .{ .original = ref.* };
-    var det: objects.ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const result = interp.wrapError(&det, objects.Number.getAsIntOrFloat(&det, &ref_shim));
     ref.* = ref_shim.consume();
     return result;
@@ -1945,7 +1943,7 @@ pub fn getCapability(interp: *Interp, shim: *Shimmerable) !*const Capability {
 }
 
 pub fn setVariableInFrame(interp: *Interp, call_frame_idx: u32, name: *Shimmerable, value: Value) !void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     try interp.wrapError(&det, vartypes.setVariable(interp, &det, call_frame_idx, name, value));
 }
 
@@ -1963,7 +1961,7 @@ pub fn setVariableUpvar(
     target_call_frame_idx: u32,
     target_name: Value,
 ) !void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, vartypes.setVariableUpvar(
         interp,
         &det,
@@ -1979,7 +1977,7 @@ pub fn getVariableTakingRef(interp: *Interp, name: *Shimmerable) !?Value {
 }
 
 pub fn getVariableTakingRefInFrame(interp: *Interp, call_frame_idx: u32, name: *Shimmerable) !?Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return interp.wrapError(&det, vartypes.getVariableTakingRef(interp, &det, call_frame_idx, name));
 }
 
@@ -1988,22 +1986,22 @@ pub fn getVariableForMutation(interp: *Interp, name: *Shimmerable) !?Value {
 }
 
 pub fn getVariableForMutationInFrame(interp: *Interp, call_frame_idx: u32, name: *Shimmerable) !?Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, vartypes.getVariableForMutation(interp, &det, call_frame_idx, name));
 }
 
 pub fn getVariableForMutationOrError(interp: *Interp, name: *Shimmerable) !Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, vartypes.getVariableForMutationOrError(interp, &det, interp.callFrameIdx(), name));
 }
 
 pub fn getVariableTakingRefOrError(interp: *Interp, name: *Shimmerable) !Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, vartypes.getVariableTakingRefOrError(interp, &det, interp.callFrameIdx(), name));
 }
 
 pub fn unsetVariable(interp: *Interp, name: *Shimmerable) !void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     try interp.wrapError(&det, vartypes.unsetVariable(interp, &det, interp.callFrameIdx(), name));
 }
 
@@ -2012,12 +2010,12 @@ pub fn unsetVariableSilent(interp: *Interp, name: *Shimmerable) !void {
 }
 
 pub fn shimGetDictValue(interp: *Interp, dict: *Shimmerable, key: Value) heap.Error!?Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, objects.Dictionary.shimGetFollowingLinks(&det, dict, key));
 }
 
 pub fn getDictValue(interp: *Interp, dict: *Dictionary, key: Value) heap.Error!?Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, dict.getFollowingLinks(&det, key));
 }
 
@@ -2025,7 +2023,7 @@ pub fn getDictValueOrError(interp: *Interp, dict: *Shimmerable, key: Value) heap
     const result = try interp.shimGetDictValue(dict, key);
     if (result) |val| return val;
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return interp.wrapError(&det, Dictionary.keyNotFoundError(&det, key));
 }
 
@@ -2038,7 +2036,7 @@ pub fn getDictValueInPlace(interp: *Interp, dict: *Value, key: Value) !?Value {
 }
 
 pub fn getDictValueRecursively(interp: *Interp, shim: *Shimmerable, context: anytype) heap.Error!?Value {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, objects.Dictionary.getRecursively(&det, shim, context));
 }
 
@@ -2062,28 +2060,28 @@ pub fn getDictValueRecursivelyOrError(interp: *Interp, shim: *Shimmerable, conte
 }
 
 pub fn putDictValueRecursively(interp: *Interp, dict: *Dictionary, context: anytype, value: Value) heap.Error!void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     try interp.wrapError(&det, dict.putRecursively(&det, context, value));
 }
 
 /// Returns whether the value was removed.
 pub fn removeDictValue(interp: *Interp, dict: *Dictionary, key: Value) !bool {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, dict.remove(&det, key));
 }
 
 pub fn removeDictValueRecursively(interp: *Interp, dict: *Dictionary, context: anytype) heap.Error!bool {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, dict.removeRecursively(&det, context));
 }
 
 pub fn getListValueRecursively(interp: *Interp, shim: *Shimmerable, keys: []Shimmerable) heap.Error!OptionalValue {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     return try interp.wrapError(&det, objects.List.getRecursively(&det, shim, keys));
 }
 
 pub fn setListValueRecursively(interp: *Interp, list: *List, indexes: []Shimmerable, value: Value) heap.Error!void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     try interp.wrapError(&det, list.setRecursively(&det, indexes, value));
 }
 

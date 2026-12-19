@@ -446,7 +446,7 @@ pub fn switchCmd(interp: *Interp, args: []Shimmerable) !void {
                     }
                 },
                 .regex => {
-                    var det: ErrorDetails = undefined;
+                    var det: ErrorDetails = .init;
                     const opts = pcre2.PCRE2_UTF | pcre2.PCRE2_UCP | pcre2.PCRE2_DOTALL;
                     const regexp = try interp.wrapError(&det, regex.Regexp.shimmerFrom(&det, &switch_body[arm_idx], opts));
 
@@ -523,7 +523,7 @@ pub fn returnCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
 
         if (flag_value) |val| switch (val) {
             .@"-code" => {
-                var det: ErrorDetails = undefined;
+                var det: ErrorDetails = .init;
                 code = try interp.wrapError(&det, Interp.ReturnCodeEnum.get(&det, value));
                 i += 2;
             },

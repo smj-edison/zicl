@@ -90,7 +90,7 @@ pub fn dictCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .assign, .usage = "?-all? dictionary ?varName ...?", .min_args = 1 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     switch (subcommand) {
@@ -627,7 +627,7 @@ fn testPartialFlatten(ta: std.mem.Allocator) !void {
     const child = try linkedDict(parent, a, objects.Integer.new(10));
     defer child.asHead().dropReference();
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     try std.testing.expect(try child.remove(&det, a));
 
     // `a` is gone even though a parent held it.

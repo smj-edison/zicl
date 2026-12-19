@@ -496,7 +496,7 @@ export fn Zicl_DupList(list: *List) ?*List {
 
 export fn Zicl_AsListMut(interp: *Interp, value: Value, out: *?*List) ReturnCode {
     out.* = null;
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     if (interp.wrapError(&det, value.asMutableInPlace(List, &det))) |maybe_mut| {
         out.* = maybe_mut;
         return .ok;
@@ -504,7 +504,7 @@ export fn Zicl_AsListMut(interp: *Interp, value: Value, out: *?*List) ReturnCode
 }
 
 export fn Zicl_DupAsList(interp: *Interp, value: Value, out: *?*List) ReturnCode {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     if (interp.wrapError(&det, value.duplicateAsType(List, &det))) |dup| {
         out.* = dup;
         return .ok;
@@ -609,7 +609,7 @@ export fn Zicl_RefDict(dict: *Dictionary) *Dictionary {
 /// place, preserving the dict's string rep.
 export fn Zicl_AsDictMut(interp: *Interp, value: Value, out: *?*Dictionary) ReturnCode {
     out.* = null;
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     if (interp.wrapError(&det, value.asMutableInPlace(Dictionary, &det))) |maybe_mut| {
         out.* = maybe_mut;
         return .ok;
@@ -617,7 +617,7 @@ export fn Zicl_AsDictMut(interp: *Interp, value: Value, out: *?*Dictionary) Retu
 }
 
 export fn Zicl_DupAsDict(interp: *Interp, value: Value, out: *?*Dictionary) ReturnCode {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     if (interp.wrapError(&det, value.duplicateAsType(Dictionary, &det))) |dup| {
         out.* = dup;
         return .ok;
@@ -628,7 +628,7 @@ export fn Zicl_DupAsDict(interp: *Interp, value: Value, out: *?*Dictionary) Retu
 }
 
 export fn Zicl_DupAsFlattenedDict(interp: *Interp, shim: *Shimmerable, out: *?*Dictionary) ReturnCode {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     if (interp.wrapError(&det, Dictionary.dupAsFlattened(&det, shim))) |dup| {
         out.* = dup;
         return .ok;
@@ -713,7 +713,7 @@ export fn Zicl_AsSource(value: Value) ?*const objects.Source {
 }
 
 export fn Zicl_AsSourceMut(value: Value) ?*objects.Source {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const source = value.asMutableInPlace(objects.Source, &det) catch |err| switch (err) {
         error.OutOfMemory => return null,
     } orelse return null;
@@ -722,7 +722,7 @@ export fn Zicl_AsSourceMut(value: Value) ?*objects.Source {
 }
 
 export fn Zicl_DupAsSource(value: Value) ?*objects.Source {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const source = value.duplicateAsType(objects.Source, &det) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
@@ -1035,7 +1035,7 @@ export fn Zicl_ResolveCap(
 ) ReturnCode {
     out.* = null;
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const cap = interp.wrapError(&det, Capability.shimmerFrom(&det, shim)) catch |err| return ReturnCode.fromError(err);
     if (cap.head.vtable != expected) return ReturnCode.fromError(interp.wrapError(
         &det,
@@ -1067,7 +1067,7 @@ export fn Zicl_CapIsClosed(head: *Capability.Head) bool {
 
 export fn Zicl_CapMarkInFlight(interp: *Interp, head: *Capability.Head) ReturnCode {
     head.markInFlight() catch {
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         return ReturnCode.fromError(interp.wrapError(
             &det,
             Capability.staleError(&det, std.mem.span(head.vtable.name)),

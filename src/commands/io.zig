@@ -34,7 +34,7 @@ pub fn streamCmd(interp: *Interp, args: []Shimmerable) !void {
         .{ .variant = .iseos, .usage = "stream", .min_args = 1, .max_args = 1 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     const cap = try interp.getCapability(&args[2]);
@@ -150,7 +150,7 @@ pub fn socketCmd(interp: *Interp, args: []Shimmerable) !void {
         .{ .variant = .connect, .usage = "host port", .min_args = 2, .max_args = 2 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     switch (subcommand) {
@@ -298,7 +298,7 @@ pub fn fileCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .tempfile, .usage = "?name?", .min_args = 0, .max_args = 1 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     switch (subcommand) {
@@ -692,7 +692,7 @@ const ns_per_second: f64 = @floatFromInt(std.time.ns_per_s);
 
 /// [sleep]
 pub fn sleepCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const seconds = (try interp.wrapError(&det, objects.Number.getAsIntOrFloat(&det, &args[1]))).asFloat();
 
     if (!std.math.isFinite(seconds) or seconds < 0) {

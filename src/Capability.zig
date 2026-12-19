@@ -22,6 +22,7 @@ const memutil = @import("memutil.zig");
 const StructIterator = memutil.StructIterator;
 const objects = @import("objects.zig");
 const ErrorDetails = objects.ErrorDetails;
+const String = objects.String;
 const capabilities = @import("capabilities.zig");
 
 const Capability = @This();
@@ -61,10 +62,10 @@ pub fn wrongCapabilityTypeError(
     expected: [*:0]const u8,
     got: [*:0]const u8,
 ) error{ BadCapability, OutOfMemory } {
-    if (det) |details| details.* = .{ .message = try objects.allocPrintZ(
+    if (det) |details| details.setValue(try String.newFormattedValue(
         "expected a {s} but got a {s}",
         .{ expected, got },
-    ) };
+    ));
     return error.BadCapability;
 }
 
@@ -92,10 +93,10 @@ pub fn shimmerFrom(det: ?*ErrorDetails, shim: *objects.Shimmerable) !*const Capa
     const parsed = try parseName(det, bytes);
 
     if (!std.mem.eql(u8, parsed.host, host_name)) {
-        if (det) |details| details.* = .{ .message = try objects.allocPrintZ(
+        if (det) |details| try details.setFormatted(
             "capability \"{s}\" belongs to {s}, and capabilities cannot be used across machines",
             .{ bytes, parsed.host },
-        ) };
+        );
         return error.BadCapability;
     }
 
@@ -419,16 +420,12 @@ pub const ParsedName = struct {
 };
 
 fn parseError(det: ?*ErrorDetails, name: []const u8) error{ OutOfMemory, BadCapability } {
-    if (det) |value| value.* = .{
-        .message = try objects.allocPrintZ("expected a capability but got \"{s}\"", .{name}),
-    };
+    if (det) |details| try details.setFormatted("expected a capability but got \"{s}\"", .{name});
     return error.BadCapability;
 }
 
 pub fn staleError(det: ?*ErrorDetails, name: []const u8) error{ OutOfMemory, StaleCapability } {
-    if (det) |value| value.* = .{
-        .message = try objects.allocPrintZ("capability \"{s}\" is stale", .{name}),
-    };
+    if (det) |details| try details.setFormatted("capability \"{s}\" is stale", .{name});
     return error.StaleCapability;
 }
 

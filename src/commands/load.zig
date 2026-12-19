@@ -109,7 +109,7 @@ pub fn dynlibCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .lookup, .usage = "dynlibCapability symbolName", .min_args = 2, .max_args = 2 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     const cap = try interp.wrapError(&det, Capability.shimmerFrom(&det, &args[2]));

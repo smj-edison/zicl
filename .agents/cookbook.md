@@ -34,7 +34,7 @@ slot.swapWithNone(); // Drops `str` and resets to `.none`.
 ## Shimmering with `Shimmerable`
 
 ```zig
-var det: objects.ErrorDetails = undefined;
+var det: ErrorDetails = .init;
 var shim: objects.Shimmerable = .{ .original = some_value };
 defer shim.discardChanges();
 
@@ -156,7 +156,7 @@ const item = list.items[0]; // Non-owning; call `takeReference()` if keeping it.
 Object-level functions take `det: ?*ErrorDetails`. On non-OOM errors, `det.message` is heap-allocated and caller-owned (free it or pass to `interp.wrapError`). Pass `null` when only the error code is needed.
 
 ```zig
-var det: objects.ErrorDetails = undefined;
+var det: ErrorDetails = .init;
 const n = objects.Integer.parse(&det, bytes) catch |err| switch (err) {
     error.OutOfMemory => return error.OutOfMemory,
     error.BadInteger, error.IntegerOverflow => {

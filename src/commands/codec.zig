@@ -169,7 +169,7 @@ pub fn codecCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         .{ .variant = .hash, .usage = "algorithm data", .min_args = 2, .max_args = 2 },
     });
 
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const subcommand: Subcommands = try interp.wrapError(&det, Parser.parse(&det, args));
 
     const data = try args[3].current().getString();

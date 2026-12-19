@@ -44,7 +44,7 @@ pub const Regexp = struct {
                 var buf: [256]u8 = undefined;
                 const msg_len = pcre2.pcre2_get_error_message_8(err_code, &buf, buf.len);
                 const msg = buf[0..@intCast(msg_len)];
-                details.* = .{ .message = try heap.global_gpa.dupeSentinel(u8, msg, 0) };
+                details.setValue(try String.newValue(msg));
             }
             return error.BadRegexp;
         };
@@ -124,7 +124,7 @@ pub fn doesStringMatch(det: ?*ErrorDetails, re: *pcre2.struct_pcre2_real_code_8,
         if (det) |details| {
             var buf: [256]u8 = undefined;
             const msg_len = pcre2.pcre2_get_error_message_8(return_code, &buf, buf.len);
-            details.* = .{ .message = try heap.global_gpa.dupeSentinel(u8, buf[0..@intCast(msg_len)], 0) };
+            try details.setString(buf[0..@intCast(msg_len)]);
         }
         return error.RegexError;
     }

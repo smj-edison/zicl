@@ -26,7 +26,7 @@ pub fn incrCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
         defer val.dropReference();
         var val_shim: Shimmerable = .{ .original = val };
         defer val_shim.discardChanges();
-        var det: ErrorDetails = undefined;
+        var det: ErrorDetails = .init;
         const contents = try interp.wrapError(&det, objects.Integer.shimmerFrom(&det, &val_shim));
         const new_contents = std.math.add(i64, contents, increment_by) catch {
             return interp.wrapError(&det, objects.Integer.overflowError(i65, &det, @as(i65, contents) + @as(i65, increment_by)));
@@ -117,7 +117,7 @@ pub fn upvarCmd(interp: *Interp, args: []Shimmerable) Interp.Error!void {
     if (args.len - upvar_names_start < 2) return error.WrongUsage;
 
     const current_frame = interp.callFrameIdx();
-    var det: ErrorDetails = undefined;
+    var det: ErrorDetails = .init;
     const target_frame = try interp.wrapError(&det, interp.getRelativeCallFrame(&det, current_frame, levels_up));
 
     var j = upvar_names_start;
