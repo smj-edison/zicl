@@ -213,7 +213,11 @@ pub fn wrapError(interp: *Interp, det: ?*ErrorDetails, result: anytype) wrapErro
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             // This error should have error details, if it's not OOM.
-            if (det) |details| interp.setResultOwning(details.message.asValue().?);
+            if (det) |details| {
+                interp.setResultOwning(details.message.asValue().?);
+                details.message = .none;
+                details.clear();
+            }
             return error.EvalError;
         },
     };

@@ -524,7 +524,6 @@ pub const Expression = struct {
                     parser.renderError(err_details, &aw.writer) catch return error.OutOfMemory;
 
                     const slice = try aw.toOwnedSliceSentinel(0);
-                    errdefer heap.global_gpa.free(slice);
                     const message = try String.newOwning(slice);
 
                     details.setValue(message.asHead().asValue());
