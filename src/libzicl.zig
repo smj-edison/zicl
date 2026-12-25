@@ -18,7 +18,6 @@ const ErrorDetails = objects.ErrorDetails;
 const List = objects.List;
 const Dictionary = objects.Dictionary;
 const Interp = @import("Interp.zig");
-const narrowError = Interp.narrowError;
 const evaltypes = @import("evaltypes.zig");
 const Capability = @import("Capability.zig");
 const capabilities = @import("capabilities.zig");
@@ -426,24 +425,61 @@ export fn Zicl_NewBool(value: bool) Value {
     return objects.Boolean.new(value);
 }
 
-export fn Zicl_GetInt(interp: *Interp, shim: *Shimmerable, out: *c_int) ReturnCode {
-    const val = interp.getInteger(shim) catch |err| return ReturnCode.fromError(err);
-    out.* = std.math.cast(c_int, val) orelse return .@"error";
+export fn Zicl_GetInt(det: ?*ErrorDetails, shim: *Shimmerable, out: *c_int) ReturnCode {
+    const val = objects.Integer.shimmerFrom(det, shim) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    out.* = std.math.cast(c_int, val) orelse {
+        return ReturnCode.fromErrorNarrowing(objects.Integer.overflowError(i64, det, val));
+    };
     return .ok;
 }
 
-export fn Zicl_GetLong(interp: *Interp, shim: *Shimmerable, out: *c_long) ReturnCode {
-    out.* = interp.getInteger(shim) catch |err| return ReturnCode.fromError(err);
+export fn Zicl_GetLong(det: ?*ErrorDetails, shim: *Shimmerable, out: *c_long) ReturnCode {
+    const val = objects.Integer.shimmerFrom(det, shim) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    out.* = std.math.cast(c_long, val) orelse {
+        return ReturnCode.fromErrorNarrowing(objects.Integer.overflowError(i64, det, val));
+    };
     return .ok;
 }
 
-export fn Zicl_GetDouble(interp: *Interp, shim: *Shimmerable, out: *f64) ReturnCode {
-    out.* = interp.getFloat(shim) catch |err| return ReturnCode.fromError(err);
+export fn Zicl_GetDouble(det: ?*ErrorDetails, shim: *Shimmerable, out: *f64) ReturnCode {
+    out.* = objects.Float.get(det, shim) catch |err| return ReturnCode.fromErrorNarrowing(err);
     return .ok;
 }
 
-export fn Zicl_GetBoolean(interp: *Interp, shim: *Shimmerable, out: *c_int) ReturnCode {
-    const result = interp.getBoolean(shim) catch |err| return ReturnCode.fromError(err);
+export fn Zicl_GetBoolean(det: ?*ErrorDetails, shim: *Shimmerable, out: *c_int) ReturnCode {
+    const result = objects.Boolean.shimmerFrom(det, shim) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    out.* = if (result) 1 else 0;
+    return .ok;
+}
+
+export fn Zicl_GetIntNoShimmer(det: ?*ErrorDetails, value: Value, out: *c_int) ReturnCode {
+    const val = objects.Integer.fromValue(det, value) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    out.* = std.math.cast(c_int, val) orelse {
+        return ReturnCode.fromErrorNarrowing(objects.Integer.overflowError(i64, det, val));
+    };
+    return .ok;
+}
+
+export fn Zicl_GetLongNoShimmer(det: ?*ErrorDetails, value: Value, out: *c_long) ReturnCode {
+    const val = objects.Integer.fromValue(det, value) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    out.* = std.math.cast(c_long, val) orelse {
+        return ReturnCode.fromErrorNarrowing(objects.Integer.overflowError(i64, det, val));
+    };
+    return .ok;
+}
+
+export fn Zicl_GetDoubleNoShimmer(det: ?*ErrorDetails, value: Value, out: *f64) ReturnCode {
+    if (objects.Float.asFloat(value)) |val| {
+        out.* = val;
+        return .ok;
+    }
+    const bytes = value.getString() catch return .oom;
+    out.* = objects.Float.parse(det, bytes) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    return .ok;
+}
+
+export fn Zicl_GetBooleanNoShimmer(det: ?*ErrorDetails, value: Value, out: *c_int) ReturnCode {
+    const result = objects.Boolean.getFromValue(det, value) catch |err| return ReturnCode.fromErrorNarrowing(err);
     out.* = if (result) 1 else 0;
     return .ok;
 }
@@ -494,29 +530,25 @@ export fn Zicl_DupList(list: *List) ?*List {
     return new_wrapped.asType(List).?;
 }
 
-export fn Zicl_AsListMut(interp: *Interp, value: Value, out: *?*List) ReturnCode {
+export fn Zicl_AsListMut(det: ?*ErrorDetails, value: Value, out: *?*List) ReturnCode {
     out.* = null;
-    var det: ErrorDetails = .init;
-    if (interp.wrapError(&det, value.asMutableInPlace(List, &det))) |maybe_mut| {
-        out.* = maybe_mut;
-        return .ok;
-    } else |err| return ReturnCode.fromError(err);
+    out.* = value.asMutableInPlace(List, det) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    return .ok;
 }
 
-export fn Zicl_DupAsList(interp: *Interp, value: Value, out: *?*List) ReturnCode {
-    var det: ErrorDetails = .init;
-    if (interp.wrapError(&det, value.duplicateAsType(List, &det))) |dup| {
-        out.* = dup;
-        return .ok;
-    } else |err| {
+export fn Zicl_DupAsList(det: ?*ErrorDetails, value: Value, out: *?*List) ReturnCode {
+    out.* = value.duplicateAsType(List, det) catch |err| {
         out.* = null;
-        return ReturnCode.fromError(err);
-    }
+        return ReturnCode.fromErrorNarrowing(err);
+    };
+    return .ok;
 }
 
-export fn Zicl_ShimmerToList(interp: *Interp, shim: *Shimmerable, out: *?*const List) ReturnCode {
-    const list = interp.getList(shim) catch |err| return ReturnCode.fromError(err);
-    out.* = list;
+export fn Zicl_ShimmerToList(det: ?*ErrorDetails, shim: *Shimmerable, out: *?*const List) ReturnCode {
+    out.* = List.shimmerFrom(det, shim) catch |err| {
+        out.* = null;
+        return ReturnCode.fromErrorNarrowing(err);
+    };
     return .ok;
 }
 
@@ -533,7 +565,7 @@ export fn Zicl_ListLength(list: *const List) c_int {
 }
 
 export fn Zicl_ListAppend(list: *List, item: Value) ReturnCode {
-    list.append(item) catch |err| return ReturnCode.fromError(narrowError(err));
+    list.append(item) catch |err| return ReturnCode.fromErrorNarrowing(err);
     return .ok;
 }
 
@@ -545,14 +577,14 @@ export fn Zicl_ListSet(list: *List, index: c_int, item: Value) ReturnCode {
 }
 
 export fn Zicl_ShimListItem(
-    interp: *Interp,
+    det: ?*ErrorDetails,
     shim: *Shimmerable,
     index: c_int,
     out: *OptionalValue,
 ) ReturnCode {
-    const list = interp.getList(shim) catch |err| {
+    const list = List.shimmerFrom(det, shim) catch |err| {
         out.* = .none;
-        return ReturnCode.fromError(err);
+        return ReturnCode.fromErrorNarrowing(err);
     };
     if (index < 0) {
         out.* = .none;
@@ -565,14 +597,6 @@ export fn Zicl_ShimListItem(
     }
     out.* = list.items[idx].asOptional();
     return .ok;
-}
-
-export fn Zicl_ListGetItem(interp: *Interp, list: *Value, index: c_int) OptionalValue {
-    const as_list = interp.getListInPlace(list) catch return .none;
-    if (index < 0) return .none;
-    const idx: usize = @intCast(index);
-    if (idx >= as_list.items.len) return .none;
-    return as_list.items[idx].asOptional();
 }
 
 export fn Zicl_ListShimmerWriteback(list: *List, index: c_int, value: Value) ReturnCode {
@@ -607,40 +631,33 @@ export fn Zicl_RefDict(dict: *Dictionary) *Dictionary {
 /// Copy-on-write in-place entry point. `Zicl_DictShimmerWriteback` is a
 /// different operation: it writes a shimmered child back into a dict key in
 /// place, preserving the dict's string rep.
-export fn Zicl_AsDictMut(interp: *Interp, value: Value, out: *?*Dictionary) ReturnCode {
+export fn Zicl_AsDictMut(det: ?*ErrorDetails, value: Value, out: *?*Dictionary) ReturnCode {
     out.* = null;
-    var det: ErrorDetails = .init;
-    if (interp.wrapError(&det, value.asMutableInPlace(Dictionary, &det))) |maybe_mut| {
-        out.* = maybe_mut;
-        return .ok;
-    } else |err| return ReturnCode.fromError(err);
+    out.* = value.asMutableInPlace(Dictionary, det) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    return .ok;
 }
 
-export fn Zicl_DupAsDict(interp: *Interp, value: Value, out: *?*Dictionary) ReturnCode {
-    var det: ErrorDetails = .init;
-    if (interp.wrapError(&det, value.duplicateAsType(Dictionary, &det))) |dup| {
-        out.* = dup;
-        return .ok;
-    } else |err| {
+export fn Zicl_DupAsDict(det: ?*ErrorDetails, value: Value, out: *?*Dictionary) ReturnCode {
+    out.* = value.duplicateAsType(Dictionary, det) catch |err| {
         out.* = null;
-        return ReturnCode.fromError(err);
-    }
+        return ReturnCode.fromErrorNarrowing(err);
+    };
+    return .ok;
 }
 
-export fn Zicl_DupAsFlattenedDict(interp: *Interp, shim: *Shimmerable, out: *?*Dictionary) ReturnCode {
-    var det: ErrorDetails = .init;
-    if (interp.wrapError(&det, Dictionary.dupAsFlattened(&det, shim))) |dup| {
-        out.* = dup;
-        return .ok;
-    } else |err| {
+export fn Zicl_DupAsFlattenedDict(det: ?*ErrorDetails, shim: *Shimmerable, out: *?*Dictionary) ReturnCode {
+    out.* = Dictionary.dupAsFlattened(det, shim) catch |err| {
         out.* = null;
-        return ReturnCode.fromError(err);
-    }
+        return ReturnCode.fromErrorNarrowing(err);
+    };
+    return .ok;
 }
 
-export fn Zicl_ShimmerToDict(interp: *Interp, shim: *Shimmerable, out: *?*const Dictionary) ReturnCode {
-    const dict = interp.getDict(shim) catch |err| return ReturnCode.fromError(err);
-    out.* = dict;
+export fn Zicl_ShimmerToDict(det: ?*ErrorDetails, shim: *Shimmerable, out: *?*const Dictionary) ReturnCode {
+    out.* = Dictionary.shimmerFrom(det, shim) catch |err| {
+        out.* = null;
+        return ReturnCode.fromErrorNarrowing(err);
+    };
     return .ok;
 }
 
@@ -659,32 +676,32 @@ export fn Zicl_DictItems(dict: *const Dictionary) [*]const Value {
 }
 
 export fn Zicl_DictPut(dict: *Dictionary, key: Value, value: Value) ReturnCode {
-    dict.put(key, value) catch |err| return ReturnCode.fromError(narrowError(err));
+    dict.put(key, value) catch |err| return ReturnCode.fromErrorNarrowing(err);
     return .ok;
 }
 
-export fn Zicl_DictRemove(dict: *Dictionary, key: Value, removed: ?*bool) ReturnCode {
-    const did_remove = dict.remove(null, key) catch |err| return ReturnCode.fromError(narrowError(err));
+export fn Zicl_DictRemove(det: ?*ErrorDetails, dict: *Dictionary, key: Value, removed: ?*bool) ReturnCode {
+    const did_remove = dict.remove(det, key) catch |err| return ReturnCode.fromErrorNarrowing(err);
     if (removed) |ptr| ptr.* = did_remove;
     return .ok;
 }
 
 export fn Zicl_ShimDictGet(
-    interp: *Interp,
+    det: ?*ErrorDetails,
     shim: *Shimmerable,
     key: Value,
     out: *OptionalValue,
 ) ReturnCode {
-    const result = interp.shimGetDictValue(shim, key) catch |err| {
+    const result = Dictionary.shimGetFollowingLinks(det, shim, key) catch |err| {
         out.* = .none;
-        return ReturnCode.fromError(err);
+        return ReturnCode.fromErrorNarrowing(err);
     };
     out.* = if (result) |val| val.asOptional() else .none;
     return .ok;
 }
 
 export fn Zicl_DictShimmerWriteback(dict: *Dictionary, key: Value, value: Value) ReturnCode {
-    dict.shimmerWriteback(key, value) catch |err| return ReturnCode.fromError(narrowError(err));
+    dict.shimmerWriteback(key, value) catch |err| return ReturnCode.fromErrorNarrowing(err);
     return .ok;
 }
 
@@ -713,8 +730,7 @@ export fn Zicl_AsSource(value: Value) ?*const objects.Source {
 }
 
 export fn Zicl_AsSourceMut(value: Value) ?*objects.Source {
-    var det: ErrorDetails = .init;
-    const source = value.asMutableInPlace(objects.Source, &det) catch |err| switch (err) {
+    const source = value.asMutableInPlace(objects.Source, null) catch |err| switch (err) {
         error.OutOfMemory => return null,
     } orelse return null;
     source.asHead().cache_id = .unassigned;
@@ -722,8 +738,7 @@ export fn Zicl_AsSourceMut(value: Value) ?*objects.Source {
 }
 
 export fn Zicl_DupAsSource(value: Value) ?*objects.Source {
-    var det: ErrorDetails = .init;
-    const source = value.duplicateAsType(objects.Source, &det) catch |err| switch (err) {
+    const source = value.duplicateAsType(objects.Source, null) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     source.asHead().cache_id = .unassigned;
@@ -752,23 +767,6 @@ export fn Zicl_SourceGetFilename(source: Value) ?[*:0]const u8 {
 export fn Zicl_SourceGetLine(source: Value) c_int {
     const as_source = source.asType(objects.Source) orelse return -1;
     return @intCast(as_source.info.line);
-}
-
-export fn Zicl_AttachSource(value: *Value, filename: [*:0]const u8, line: c_int) ReturnCode {
-    const bytes = value.getString() catch return .oom;
-
-    const file_name = objects.String.newValue(std.mem.span(filename)) catch return .oom;
-    // `Source.new` borrows `file_name`, so the constructing reference is ours
-    // to drop either way.
-    defer file_name.dropReference();
-
-    const source = objects.Source.new(bytes, .{
-        .file_name = file_name.asOptional(),
-        .line = @intCast(line),
-        .column = 1,
-    }) catch return .oom;
-    value.swap(source.asHead().asValue());
-    return .ok;
 }
 
 // ===== Interpreter =====
@@ -813,18 +811,34 @@ export fn Zicl_EvalFile(interp: *Interp, filename: [*:0]const u8) ReturnCode {
     return ReturnCode.fromErrorUnion(interp.evalFile(std.mem.span(filename)));
 }
 
-export fn Zicl_GetClosure(interp: *Interp, closure_value: Value, out: *?*evaltypes.Closure) ReturnCode {
+export fn Zicl_ShimmerToClosure(
+    det: ?*ErrorDetails,
+    shim: *Shimmerable,
+    out: *?*const evaltypes.Closure,
+) ReturnCode {
     out.* = null;
-    var shim: Shimmerable = .{ .original = closure_value };
-    defer shim.discardChanges();
-    // `getClosure` returns the closure already referenced for us.
-    const closure = interp.getClosure(&shim, false) catch |err| return ReturnCode.fromError(err);
+    const closure = evaltypes.Closure.shimmerFrom(det, shim) catch |err| {
+        return ReturnCode.fromErrorNarrowing(err);
+    };
+    if (closure.content.is_method) {
+        if (det) |details| details.setInterned("method cannot be invoked as function");
+        return .@"error";
+    }
     out.* = closure;
     return .ok;
 }
 
-/// Release a handle obtained from Zicl_GetClosure.
-export fn Zicl_DropClosure(closure: *evaltypes.Closure) void {
+export fn Zicl_BoxClosure(closure: *evaltypes.Closure) Value {
+    return closure.asHead().asValue();
+}
+
+export fn Zicl_RefClosure(closure: *const evaltypes.Closure) *evaltypes.Closure {
+    const mut_closure = @constCast(closure);
+    mut_closure.asHead().incrRefCount();
+    return mut_closure;
+}
+
+export fn Zicl_DropRefClosure(closure: *evaltypes.Closure) void {
     closure.asHead().dropReference();
 }
 
@@ -835,7 +849,7 @@ export fn Zicl_DropClosure(closure: *evaltypes.Closure) void {
 /// interpreter; read it with Zicl_GetResult.
 export fn Zicl_CallClosure(
     interp: *Interp,
-    closure: *evaltypes.Closure,
+    closure: *const evaltypes.Closure,
     argc: c_int,
     argv: [*]Shimmerable,
 ) ReturnCode {
@@ -843,8 +857,13 @@ export fn Zicl_CallClosure(
     // Usually the stack trace gets cleared with value evaluation,
     // but we have to do it manually here.
     interp.stack_trace.swapWithNone();
+    // Keep `closure` alive for the call in case the body drops the value `closure`
+    // was borrowed from.
+    const mut_closure = @constCast(closure);
+    mut_closure.asHead().incrRefCount();
+    defer mut_closure.asHead().dropReference();
     // Use the higher level `invokeCommand` so tailcalls are handled.
-    const command_variant: Interp.CommandVariant = .{ .closure = closure };
+    const command_variant: Interp.CommandVariant = .{ .closure = mut_closure };
     return ReturnCode.fromErrorUnion(interp.invokeCommand(&command_variant, args, null));
 }
 
@@ -1028,22 +1047,22 @@ export fn Zicl_CapHeadRegister(head: *Capability.Head) ReturnCode {
 }
 
 export fn Zicl_ResolveCap(
-    interp: *Interp,
+    det: ?*ErrorDetails,
     shim: *Shimmerable,
     expected: *const Capability.Head.VTable,
     out: *?*Capability.Head,
 ) ReturnCode {
     out.* = null;
 
-    var det: ErrorDetails = .init;
-    const cap = interp.wrapError(&det, Capability.shimmerFrom(&det, shim)) catch |err| return ReturnCode.fromError(err);
-    if (cap.head.vtable != expected) return ReturnCode.fromError(interp.wrapError(
-        &det,
-        Capability.wrongCapabilityTypeError(&det, expected.name, cap.head.vtable.name),
-    ));
+    const cap = Capability.shimmerFrom(det, shim) catch |err| return ReturnCode.fromErrorNarrowing(err);
+    if (cap.head.vtable != expected) {
+        return ReturnCode.fromErrorNarrowing(
+            Capability.wrongCapabilityTypeError(det, expected.name, cap.head.vtable.name),
+        );
+    }
     cap.head.markInFlight() catch {
         const cap_value = shim.getString() catch return .oom;
-        return ReturnCode.fromError(interp.wrapError(&det, Capability.staleError(&det, cap_value)));
+        return ReturnCode.fromErrorNarrowing(Capability.staleError(det, cap_value));
     };
     out.* = cap.head;
     return .ok;
@@ -1065,13 +1084,11 @@ export fn Zicl_CapIsClosed(head: *Capability.Head) bool {
     return head.hasCloseBeenInitiated();
 }
 
-export fn Zicl_CapMarkInFlight(interp: *Interp, head: *Capability.Head) ReturnCode {
+export fn Zicl_CapMarkInFlight(det: ?*ErrorDetails, head: *Capability.Head) ReturnCode {
     head.markInFlight() catch {
-        var det: ErrorDetails = .init;
-        return ReturnCode.fromError(interp.wrapError(
-            &det,
-            Capability.staleError(&det, std.mem.span(head.vtable.name)),
-        ));
+        return ReturnCode.fromErrorNarrowing(
+            Capability.staleError(det, std.mem.span(head.vtable.name)),
+        );
     };
     return .ok;
 }

@@ -26,13 +26,45 @@
     } while (0)
 
 /* Read list item `index` back as a long, via the shimmerable coercion path. */
-static long item_as_long(Zicl_Interp *interp, Zicl_Val *list, int index) {
-    Zicl_OptVal ov = Zicl_ListGetItem(interp, list, index);
-    if (Zicl_IsNone(ov)) return -999999;
-    Zicl_Shim shim = Zicl_NewShim(Zicl_Unwrap(ov));
+static long item_as_long(Zicl_Val list, int index) {
+    Zicl_Shim list_shim = Zicl_NewShim(list);
+    Zicl_OptVal ov;
+    if (Zicl_ShimListItem(NULL, &list_shim, index, &ov) != ZICL_OK) {
+        Zicl_ShimDiscardChanges(&list_shim);
+        return -999998;
+    }
+    if (Zicl_IsNone(ov)) {
+        Zicl_ShimDiscardChanges(&list_shim);
+        return -999999;
+    }
+    Zicl_Shim item_shim = Zicl_NewShim(Zicl_Unwrap(ov));
     long n = -888888;
-    if (Zicl_GetLong(interp, &shim, &n) != ZICL_OK) return -777777;
+    if (Zicl_GetLong(NULL, &item_shim, &n) != ZICL_OK) {
+        Zicl_ShimDiscardChanges(&item_shim);
+        Zicl_ShimDiscardChanges(&list_shim);
+        return -777777;
+    }
+    Zicl_ShimDiscardChanges(&item_shim);
+    Zicl_ShimDiscardChanges(&list_shim);
     return n;
+}
+
+/* Exercises ZICL_TRY + Zicl_WrapError inside a C command: parses arg 1 as a
+ * long and doubles it, moving any parse error onto `interp`. */
+static int double_cmd(Zicl_Interp *interp, int argc, Zicl_Shim *argv) {
+    (void)argc;
+    Zicl_RetCode status = ZICL_OK;
+    Zicl_ErrDet det = ZICL_ERR_DET_INIT;
+    long n = 0;
+    ZICL_TRY(status, Zicl_WrapError(interp, &det, Zicl_GetLong(&det, &argv[1], &n)));
+    return Zicl_SetResultLong(interp, n * 2);
+}
+
+/* Custom det-based helper exercising Zicl_FailFormatted / Zicl_FailInterned. */
+static Zicl_RetCode require_positive(Zicl_ErrDet *det, long n) {
+    if (n == 0) return Zicl_FailInterned(det, "must not be zero");
+    if (n < 0) return Zicl_FailFormatted(det, "expected positive, got %ld", n);
+    return ZICL_OK;
 }
 
 /* Reports the name of the closure currently executing (or "(none)" at the
@@ -332,7 +364,7 @@ int main(void) {
         Zicl_Val lv = Zicl_BoxList(list);
         Zicl_MakeCrossthread(lv);
         Zicl_List *ml = NULL;
-        CHECK(Zicl_AsListMut(interp, lv, &ml) == ZICL_OK);
+        CHECK(Zicl_AsListMut(NULL, lv, &ml) == ZICL_OK);
         CHECK(ml == NULL);  /* cross-thread: cannot mutate in place */
         Zicl_DropRef(lv);
     }
@@ -356,15 +388,91 @@ int main(void) {
         Zicl_DropRef(shi);
     }
 
-    /* Numbers: inline constructors, plus a shimmerable coercion. */
+    /* Numbers: inline constructors, shimmerable coercions, and NoShimmer parsers. */
     {
         CHECK(Zicl_NewLong(42).raw.integer.value == 42);
         CHECK(Zicl_NewDouble(3.5).raw.float_val.value == 3.5);
         CHECK(Zicl_NewBool(true).raw.boolean.value);
         Zicl_Shim shim = Zicl_NewShim(Zicl_NewLong(7));
         long n = 0;
-        CHECK(Zicl_GetLong(interp, &shim, &n) == ZICL_OK);
+        CHECK(Zicl_GetLong(NULL, &shim, &n) == ZICL_OK);
         CHECK(n == 7);
+
+        int vi = 0;
+        long vl = 0;
+        double vd = 0.0;
+        int vb = 0;
+        CHECK(Zicl_GetIntNoShimmer(NULL, Zicl_InternStr("12"), &vi) == ZICL_OK && vi == 12);
+        CHECK(Zicl_GetLongNoShimmer(NULL, Zicl_InternStr("34"), &vl) == ZICL_OK && vl == 34);
+        CHECK(Zicl_GetDoubleNoShimmer(NULL, Zicl_InternStr("2.5"), &vd) == ZICL_OK && vd == 2.5);
+        CHECK(Zicl_GetBooleanNoShimmer(NULL, Zicl_InternStr("true"), &vb) == ZICL_OK && vb == 1);
+    }
+
+    /* ErrDet: direct capture, NULL (silent), Zicl_WrapError, ZICL_TRY,
+     * Zicl_GetInt overflow, Zicl_ErrDetSet*, and Zicl_Fail* helpers. */
+    {
+        Zicl_ErrDet det = ZICL_ERR_DET_INIT;
+        Zicl_Shim bad = Zicl_NewShim(Zicl_InternStr("not-a-number"));
+        long n = 0;
+        CHECK(Zicl_GetLong(&det, &bad, &n) == ZICL_ERR);
+        CHECK(Zicl_IsSome(det.message));
+        CHECK(strstr(Zicl_ErrDetMessage(&det), "not-a-number") != NULL);
+        Zicl_ErrDetClear(&det);
+        CHECK(Zicl_IsNone(det.message));
+        CHECK(det.index == ZICL_NO_INDEX);
+
+        /* NULL skips allocating an error message. */
+        CHECK(Zicl_GetLong(NULL, &bad, &n) == ZICL_ERR);
+
+        /* Zicl_GetInt overflow populates det.message. */
+        Zicl_Shim huge = Zicl_NewShim(Zicl_NewLong((int64_t)1 << 40));
+        int small_i = 0;
+        CHECK(Zicl_GetInt(&det, &huge, &small_i) == ZICL_ERR);
+        CHECK(Zicl_IsSome(det.message));
+        CHECK(strstr(Zicl_ErrDetMessage(&det), "too big") != NULL);
+        Zicl_ErrDetClear(&det);
+
+        /* Zicl_WrapError transfers the error onto `interp` and clears `det`. */
+        CHECK(Zicl_WrapError(interp, &det, Zicl_GetLong(&det, &bad, &n)) == ZICL_ERR);
+        CHECK(Zicl_IsNone(det.message));
+        const char *res = Zicl_String(Zicl_GetResult(interp));
+        CHECK(res != NULL && strstr(res, "not-a-number") != NULL);
+
+        /* Zicl_WrapError leaves `interp` untouched when `det` is empty (e.g.
+         * an interp-level error mixed into the same command). */
+        CHECK(Zicl_WrapError(interp, &det, Zicl_SetErrorString(interp, "direct", -1)) == ZICL_ERR);
+        CHECK(strcmp(Zicl_String(Zicl_GetResult(interp)), "direct") == 0);
+
+        /* ZICL_TRY + Zicl_WrapError inside a registered command. */
+        CHECK(Zicl_CreateCommand(interp, "c_double", double_cmd, "value", 1, 1) == ZICL_OK);
+        CHECK(Zicl_Eval(interp, "c_double 21") == ZICL_OK);
+        CHECK(strcmp(Zicl_String(Zicl_GetResult(interp)), "42") == 0);
+        CHECK(Zicl_Eval(interp, "c_double nope") == ZICL_ERR);
+        CHECK(strstr(Zicl_String(Zicl_GetResult(interp)), "nope") != NULL);
+
+        /* Custom det helpers: interned, formatted, string, and NULL sink. */
+        CHECK(require_positive(&det, 1) == ZICL_OK);
+        CHECK(require_positive(&det, 0) == ZICL_ERR);
+        CHECK(strcmp(Zicl_ErrDetMessage(&det), "must not be zero") == 0);
+        Zicl_ErrDetClear(&det);
+        CHECK(require_positive(&det, -5) == ZICL_ERR);
+        CHECK(strcmp(Zicl_ErrDetMessage(&det), "expected positive, got -5") == 0);
+        Zicl_ErrDetClear(&det);
+        CHECK(require_positive(NULL, -5) == ZICL_ERR);
+        CHECK(Zicl_FailString(&det, "hello world", 5) == ZICL_ERR);
+        CHECK(strcmp(Zicl_ErrDetMessage(&det), "hello") == 0);
+        Zicl_ErrDetClear(&det);
+
+        /* Direct Zicl_ErrDetSet* helpers (return ZICL_OK / void). */
+        Zicl_ErrDetSetInterned(&det, "static err");
+        CHECK(strcmp(Zicl_ErrDetMessage(&det), "static err") == 0);
+        Zicl_ErrDetClear(&det);
+        CHECK(Zicl_ErrDetSetString(&det, "abcde", 3) == ZICL_OK);
+        CHECK(strcmp(Zicl_ErrDetMessage(&det), "abc") == 0);
+        Zicl_ErrDetClear(&det);
+        CHECK(Zicl_ErrDetSetFormatted(&det, "code=%d msg=%s", 42, "bad") == ZICL_OK);
+        CHECK(strcmp(Zicl_ErrDetMessage(&det), "code=42 msg=bad") == 0);
+        Zicl_ErrDetClear(&det);
     }
 
     /* List copy-on-write: in-place branch (uniquely owned, no copy). */
@@ -377,7 +485,7 @@ int main(void) {
 
         Zicl_Val lv = Zicl_BoxList(list);
         Zicl_List *ml = NULL;
-        CHECK(Zicl_AsListMut(interp, lv, &ml) == ZICL_OK);
+        CHECK(Zicl_AsListMut(NULL, lv, &ml) == ZICL_OK);
         CHECK(ml != NULL);  /* in place: no copy */
         uint32_t rc_before = Zicl_RefCount(lv);
         CHECK(Zicl_ListAppend(ml, Zicl_NewLong(3)) == ZICL_OK);
@@ -395,9 +503,9 @@ int main(void) {
         Zicl_Val shared = Zicl_Ref(lv);  /* refcount 2 */
 
         Zicl_List *ml = NULL;
-        CHECK(Zicl_AsListMut(interp, shared, &ml) == ZICL_OK);
+        CHECK(Zicl_AsListMut(NULL, shared, &ml) == ZICL_OK);
         CHECK(ml == NULL);  /* shared: must dup */
-        CHECK(Zicl_DupAsList(interp, shared, &ml) == ZICL_OK);
+        CHECK(Zicl_DupAsList(NULL, shared, &ml) == ZICL_OK);
         CHECK(ml != NULL);
         CHECK(Zicl_ListLength(ml) == 2);
 
@@ -409,7 +517,7 @@ int main(void) {
 
         /* Commit: release the old shared value, store the new list. */
         ZICL_SWAP(&shared, Zicl_BoxList(ml));
-        CHECK(item_as_long(interp, &shared, 3) == 40);
+        CHECK(item_as_long(shared, 3) == 40);
         Zicl_DropRef(shared);  /* the new copy */
         Zicl_DropRef(lv);       /* the original, now refcount 1 */
     }
@@ -425,19 +533,22 @@ int main(void) {
         CHECK(Zicl_ListSet(list, 5, v2) == ZICL_ERR);  /* out of range */
 
         Zicl_Val lv = Zicl_BoxList(list);
-        CHECK(item_as_long(interp, &lv, 0) == 999);
-        CHECK(item_as_long(interp, &lv, 1) == 200);
-        CHECK(Zicl_IsNone(Zicl_ListGetItem(interp, &lv, 2)));   /* too large */
-        CHECK(Zicl_IsNone(Zicl_ListGetItem(interp, &lv, -1)));  /* negative */
+        CHECK(item_as_long(lv, 0) == 999);
+        CHECK(item_as_long(lv, 1) == 200);
 
-        /* ShimListItem over a shimmerable built from the list value. */
+        /* ShimmerToList + ListItems, plus ShimListItem out-of-range checks. */
         Zicl_Shim shim = Zicl_NewShim(lv);
+        const Zicl_List *as_list = NULL;
+        CHECK(Zicl_ShimmerToList(NULL, &shim, &as_list) == ZICL_OK);
+        CHECK(as_list != NULL && Zicl_ListLength(as_list) == 2);
+        CHECK(Zicl_ListItems(as_list)[0].raw.integer.value == 999);
+
         Zicl_OptVal out;
-        CHECK(Zicl_ShimListItem(interp, &shim, 1, &out) == ZICL_OK);
+        CHECK(Zicl_ShimListItem(NULL, &shim, 1, &out) == ZICL_OK);
         CHECK(!Zicl_IsNone(out));
-        CHECK(Zicl_ShimListItem(interp, &shim, 9, &out) == ZICL_OK);
+        CHECK(Zicl_ShimListItem(NULL, &shim, 9, &out) == ZICL_OK);
         CHECK(Zicl_IsNone(out));
-        CHECK(Zicl_ShimListItem(interp, &shim, -1, &out) == ZICL_OK);
+        CHECK(Zicl_ShimListItem(NULL, &shim, -1, &out) == ZICL_OK);
         CHECK(Zicl_IsNone(out));
 
         /* DiscardChanges rolls back any shimmered duplicate. */
@@ -453,7 +564,7 @@ int main(void) {
         CHECK(list != NULL);
         CHECK(Zicl_ListLength(list) == 2);
         Zicl_Val lv = Zicl_BoxList(list);
-        CHECK(item_as_long(interp, &lv, 0) == 7);
+        CHECK(item_as_long(lv, 0) == 7);
         Zicl_DropRef(lv);
     }
 
@@ -502,7 +613,7 @@ int main(void) {
 
         Zicl_Val dv = Zicl_BoxDict(dict);
         Zicl_Dict *md = NULL;
-        CHECK(Zicl_AsDictMut(interp, dv, &md) == ZICL_OK);
+        CHECK(Zicl_AsDictMut(NULL, dv, &md) == ZICL_OK);
         CHECK(md != NULL);  /* in place: no copy */
         CHECK(Zicl_DictPut(md, Zicl_NewLong(2), Zicl_NewLong(22)) == ZICL_OK);
         CHECK(Zicl_DictLength(md) == 4);
@@ -510,7 +621,7 @@ int main(void) {
         Zicl_Val k1 = Zicl_NewLong(1);
         Zicl_Shim dv_shim = Zicl_NewShim(dv);
         Zicl_OptVal got;
-        CHECK(Zicl_ShimDictGet(interp, &dv_shim, k1, &got) == ZICL_OK);
+        CHECK(Zicl_ShimDictGet(NULL, &dv_shim, k1, &got) == ZICL_OK);
         CHECK(!Zicl_IsNone(got));
         Zicl_ShimDiscardChanges(&dv_shim);
         Zicl_DropRef(k1);
@@ -525,9 +636,9 @@ int main(void) {
         Zicl_Val shared = Zicl_Ref(dv);  /* refcount 2 */
 
         Zicl_Dict *md = NULL;
-        CHECK(Zicl_AsDictMut(interp, shared, &md) == ZICL_OK);
+        CHECK(Zicl_AsDictMut(NULL, shared, &md) == ZICL_OK);
         CHECK(md == NULL);  /* shared: must dup */
-        CHECK(Zicl_DupAsDict(interp, shared, &md) == ZICL_OK);
+        CHECK(Zicl_DupAsDict(NULL, shared, &md) == ZICL_OK);
         CHECK(md != NULL);
         CHECK(Zicl_DictPut(md, Zicl_NewLong(20), Zicl_NewLong(200)) == ZICL_OK);
         CHECK(Zicl_DictLength(md) == 4);
@@ -538,7 +649,7 @@ int main(void) {
         Zicl_Val k20 = Zicl_NewLong(20);
         Zicl_Shim shared_shim = Zicl_NewShim(shared);
         Zicl_OptVal got;
-        CHECK(Zicl_ShimDictGet(interp, &shared_shim, k20, &got) == ZICL_OK);
+        CHECK(Zicl_ShimDictGet(NULL, &shared_shim, k20, &got) == ZICL_OK);
         CHECK(!Zicl_IsNone(got));  /* new key present in the copy */
         Zicl_ShimDiscardChanges(&shared_shim);
         Zicl_DropRef(k20);
@@ -552,16 +663,16 @@ int main(void) {
         Zicl_Dict *dict = Zicl_NewDict(kv, 4);
         Zicl_Val dv = Zicl_BoxDict(dict);
         Zicl_Dict *md = NULL;
-        CHECK(Zicl_AsDictMut(interp, dv, &md) == ZICL_OK);
+        CHECK(Zicl_AsDictMut(NULL, dv, &md) == ZICL_OK);
         CHECK(md != NULL);
         bool removed = false;
-        CHECK(Zicl_DictRemove(md, Zicl_NewLong(1), &removed) == ZICL_OK);
+        CHECK(Zicl_DictRemove(NULL, md, Zicl_NewLong(1), &removed) == ZICL_OK);
         CHECK(removed);
         CHECK(Zicl_DictLength(md) == 2);
         Zicl_Val k1 = Zicl_NewLong(1);
         Zicl_Shim dv_shim = Zicl_NewShim(dv);
         Zicl_OptVal got;
-        CHECK(Zicl_ShimDictGet(interp, &dv_shim, k1, &got) == ZICL_OK);
+        CHECK(Zicl_ShimDictGet(NULL, &dv_shim, k1, &got) == ZICL_OK);
         CHECK(Zicl_IsNone(got));  /* gone */
         Zicl_ShimDiscardChanges(&dv_shim);
         Zicl_DropRef(k1);
@@ -624,16 +735,16 @@ int main(void) {
         Zicl_DropRefDict(child);
     }
 
-    /* Source copy-on-write: in-place branch (uniquely owned, annotate line). */
+    /* Source copy-on-write: in-place branch (uniquely owned, annotate file and line). */
     {
         Zicl_Val s;
         CHECK(Zicl_NewString(&s, "script text", 11) == ZICL_OK);
-        CHECK(Zicl_AttachSource(&s, "file.tcl", 10) == ZICL_OK);
-        CHECK(Zicl_AsSource(s) != NULL);  /* s is now a Source */
-
         Zicl_Source *ms = Zicl_AsSourceMut(s);
-        CHECK(ms != NULL);  /* in place: no copy */
-        ms->line = 20;   /* line is a plain uint32; safe to write directly */
+        CHECK(ms != NULL);  /* shimmered in place, no copy */
+        ZICL_SWAP(&ms->file_name, Zicl_InternStr("file.tcl"));
+        ms->line = 20;
+        CHECK(Zicl_AsSource(s) != NULL);
+        CHECK(strcmp(Zicl_SourceGetFilename(s), "file.tcl") == 0);
         CHECK(Zicl_SourceGetLine(s) == 20);
         Zicl_DropRef(s);
     }
@@ -662,7 +773,10 @@ int main(void) {
     {
         Zicl_Val s;
         CHECK(Zicl_NewString(&s, "more script", 11) == ZICL_OK);
-        CHECK(Zicl_AttachSource(&s, "other.tcl", 1) == ZICL_OK);
+        Zicl_Source *init_src = Zicl_AsSourceMut(s);
+        CHECK(init_src != NULL);
+        ZICL_SWAP(&init_src->file_name, Zicl_InternStr("other.tcl"));
+        init_src->line = 1;
         Zicl_Val shared = Zicl_Ref(s);  /* refcount 2 */
 
         Zicl_Source *ms = Zicl_AsSourceMut(shared);
@@ -714,19 +828,21 @@ int main(void) {
         CHECK(got != NULL && len == 1 && got[0] == '5');
     }
 
-    /* Closures: GetClosure resolves a value into a reusable handle, GetBody
-     * reads its (unattached, here) source location, CallClosure invokes it
-     * -- possibly more than once -- and ReleaseClosure frees the handle.
-     * [fn] leaves a closure value as the eval result; resolve it instead of
-     * going through [apply]. argv[0] is the name slot callClosure expects
-     * (unused for a plain, non-method closure). */
+    /* Closures: ShimmerToClosure resolves a shim into a borrowed handle,
+     * RefClosure/DropRefClosure keep an owned handle across calls, GetBody
+     * reads its source location, and CallClosure invokes it -- possibly more
+     * than once. [fn] leaves a closure value as the eval result; argv[0] is the
+     * name slot callClosure expects (unused for a plain, non-method closure). */
     {
         CHECK(Zicl_Eval(interp, "fn {a b} { + $a $b }") == ZICL_OK);
-        Zicl_Val closure_value = Zicl_GetResult(interp);
+        Zicl_Val closure_value = Zicl_Ref(Zicl_GetResult(interp));
+        Zicl_Shim closure_shim = Zicl_NewShim(closure_value);
 
-        Zicl_Closure *closure = NULL;
-        CHECK(Zicl_GetClosure(interp, closure_value, &closure) == ZICL_OK);
-        CHECK(closure != NULL);
+        const Zicl_Closure *borrowed = NULL;
+        CHECK(Zicl_ShimmerToClosure(NULL, &closure_shim, &borrowed) == ZICL_OK);
+        CHECK(borrowed != NULL);
+        Zicl_Closure *closure = Zicl_RefClosure(borrowed);
+        Zicl_ShimDiscardChanges(&closure_shim);
 
         /* The tokenizer wraps every literal word as a Source carrying a
          * relative line number, even without a file (evalString, not
@@ -758,15 +874,22 @@ int main(void) {
         got = Zicl_GetString(Zicl_GetResult(interp), &len);
         CHECK(got != NULL && len == 1 && got[0] == '3');
 
-        Zicl_DropClosure(closure);
+        Zicl_DropRefClosure(closure);
+        Zicl_DropRef(closure_value);
 
-        /* A [method] closure is rejected by Zicl_GetClosure with ZICL_ERR,
+        /* A [method] closure is rejected by Zicl_ShimmerToClosure with ZICL_ERR,
          * matching plain command dispatch when a method is invoked as a
          * function. */
         CHECK(Zicl_Eval(interp, "method {self} {} { }") == ZICL_OK);
-        Zicl_Closure *method = NULL;
-        CHECK(Zicl_GetClosure(interp, Zicl_GetResult(interp), &method) == ZICL_ERR);
+        Zicl_Shim method_shim = Zicl_NewShim(Zicl_GetResult(interp));
+        const Zicl_Closure *method = NULL;
+        Zicl_ErrDet method_det = ZICL_ERR_DET_INIT;
+        CHECK(Zicl_ShimmerToClosure(&method_det, &method_shim, &method) == ZICL_ERR);
         CHECK(method == NULL);
+        CHECK(Zicl_IsSome(method_det.message));
+        CHECK(strstr(Zicl_ErrDetMessage(&method_det), "method") != NULL);
+        Zicl_ErrDetClear(&method_det);
+        Zicl_ShimDiscardChanges(&method_shim);
     }
 
     /* GetClosureNameBeingEvaluated: ZICL_NONE at the top level, the closure's
@@ -791,10 +914,11 @@ int main(void) {
     {
         CHECK(Zicl_Eval(interp, "fn tc_b {} { return tailcalled }") == ZICL_OK);
         CHECK(Zicl_Eval(interp, "fn tc_a {} { tailcall tc_b }") == ZICL_OK);
-        Zicl_Val closure_value = Zicl_GetResult(interp);
+        Zicl_Val closure_value = Zicl_Ref(Zicl_GetResult(interp));
+        Zicl_Shim closure_shim = Zicl_NewShim(closure_value);
 
-        Zicl_Closure *closure = NULL;
-        CHECK(Zicl_GetClosure(interp, closure_value, &closure) == ZICL_OK);
+        const Zicl_Closure *closure = NULL;
+        CHECK(Zicl_ShimmerToClosure(NULL, &closure_shim, &closure) == ZICL_OK);
 
         Zicl_Shim argv[1] = { Zicl_NewShim(closure_value) };
         CHECK(Zicl_CallClosure(interp, closure, 1, argv) == ZICL_OK);
@@ -802,7 +926,8 @@ int main(void) {
         const char *got = Zicl_GetString(Zicl_GetResult(interp), &len);
         CHECK(got != NULL && len == 10 && memcmp(got, "tailcalled", 10) == 0);
 
-        Zicl_DropClosure(closure);
+        Zicl_ShimDiscardChanges(&closure_shim);
+        Zicl_DropRef(closure_value);
     }
 
     /* Local arena snapshot/rewind: rendering an inline integer's string rep

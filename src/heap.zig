@@ -139,6 +139,20 @@ pub const ReturnCode = enum(c_int) {
         };
     }
 
+    pub fn fromErrorNarrowing(err: anyerror) ReturnCode {
+        return switch (err) {
+            error.EvalError => .@"error",
+            error.PropagateResult => .@"return",
+            error.OutOfMemory => .oom,
+            error.Break => .@"break",
+            error.Continue => .@"continue",
+            error.Exit => .exit,
+            error.WrongUsage => .usage,
+            error.Tailcall => .tailcall,
+            else => .@"error",
+        };
+    }
+
     pub fn toError(self: ReturnCode) Error!void {
         switch (self) {
             .ok => return,

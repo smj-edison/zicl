@@ -29,9 +29,9 @@ typedef enum Zicl_RetCode : int {
     ZICL_TAILCALL = 8
 } Zicl_RetCode;
 
-/* Convenience wrapper for checking the return code, and if not ZICL_OK,
- * return said return code. */
-#define ZICL_TRY(call, status)                  \
+/* Convenience wrapper for storing a return code in `status` (for errdefer-style
+ * `defer` checks), and returning it immediately if not ZICL_OK. */
+#define ZICL_TRY(status, call)                  \
     do {                                        \
         (status) = (call);                      \
         if ((status) != ZICL_OK)                \
@@ -308,10 +308,8 @@ const char *Zicl_GetString(Zicl_Val object, int *len);
 const char *Zicl_FormatList(const char *const *items, size_t count, int *len);
 /* Box an object pointer into the `Zicl_Val` tagged union. */
 Zicl_Val Zicl_BoxObject(Zicl_Obj *obj);
-/* Whether this value can mutate in place. Always false for non-object variants. */
+/* Whether this value can mutate or shimmer in place. Always false for non-object variants. */
 bool Zicl_CanMutate(Zicl_Val value);
-/* Whether this value can shimmer in place. Always false for non-object variants. */
-bool Zicl_CanShimmer(Zicl_Val value);
 
 /* String equality. May allocate, which means it also may return ZICL_OOM. */
 Zicl_RetCode Zicl_Equals(Zicl_Val a, Zicl_Val b, int *out);
@@ -320,7 +318,7 @@ Zicl_RetCode Zicl_Equals(Zicl_Val a, Zicl_Val b, int *out);
 bool Zicl_QuickEquals(Zicl_Val a, Zicl_Val b);
 
 /* Object debugging. Does a raw (relaxed) read of the ref count.
- * You probably want `Zicl_CanMutate` or `Zicl_CanShimmer`. */
+ * You probably want `Zicl_CanMutate`. */
 uint32_t Zicl_RefCount(Zicl_Val value);
 uint32_t *Zicl_RefCountPtr(Zicl_Val value);
 
@@ -412,18 +410,11 @@ void Zicl_ClearStop(Zicl_Interp *interp);
 
 Zicl_RetCode Zicl_NewString(Zicl_Val *out, const char *ptr, int len);
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 2, 3)))
-#endif
-/* C-style string formatting. */
-static inline int Zicl_NewStringFormatted(Zicl_Val *out, const char *fmt, ...) {
+static inline Zicl_RetCode Zicl_NewStringVFormatted(Zicl_Val *out, const char *fmt, va_list args) {
     char stack_buf[256];
-    va_list args;
-    va_start(args, fmt);
     va_list args_copy;
     va_copy(args_copy, args);
     int needed = vsnprintf(stack_buf, sizeof(stack_buf), fmt, args);
-    va_end(args);
     if (needed < 0) {
         va_end(args_copy);
         return ZICL_ERR;
@@ -440,9 +431,131 @@ static inline int Zicl_NewStringFormatted(Zicl_Val *out, const char *fmt, ...) {
     }
     vsnprintf(heap_buf, (size_t)needed + 1, fmt, args_copy);
     va_end(args_copy);
-    int rc = Zicl_NewString(out, heap_buf, needed);
+    Zicl_RetCode rc = Zicl_NewString(out, heap_buf, needed);
     free(heap_buf);
     return rc;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+/* C-style string formatting. */
+static inline Zicl_RetCode Zicl_NewStringFormatted(Zicl_Val *out, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    Zicl_RetCode rc = Zicl_NewStringVFormatted(out, fmt, args);
+    va_end(args);
+    return rc;
+}
+
+/* ===== Error details =====
+ * Lower-level object and coercion functions take a nullable `Zicl_ErrDet *det`
+ * instead of `Zicl_Interp *`. On ZICL_ERR, `det->message` holds a caller-owned
+ * Zicl_Val (free with `Zicl_ErrDetClear`, or move onto an interpreter with
+ * `Zicl_WrapError`). Pass NULL to skip formatting an error message. */
+
+typedef struct Zicl_ErrDet {
+    Zicl_OptVal message;
+    /* UINT64_MAX when no byte index was recorded. */
+    uint64_t index;
+} Zicl_ErrDet;
+
+#define ZICL_NO_INDEX UINT64_MAX
+#define ZICL_ERR_DET_INIT ((Zicl_ErrDet){ .message = ZICL_NONE, .index = ZICL_NO_INDEX })
+
+static inline void Zicl_ErrDetClear(Zicl_ErrDet *det) {
+    if (Zicl_IsSome(det->message)) {
+        Zicl_DropRef(Zicl_Unwrap(det->message));
+        det->message = ZICL_NONE;
+    }
+    det->index = ZICL_NO_INDEX;
+}
+
+static inline const char *Zicl_ErrDetMessage(const Zicl_ErrDet *det) {
+    return Zicl_IsSome(det->message) ? Zicl_String(Zicl_Unwrap(det->message)) : NULL;
+}
+
+/* If `det` holds an error message, transfer it to `interp` and reset `det`.
+ * Safe to call directly around a single call or once at the top of a command
+ * via `defer { Zicl_WrapError(interp, &det, rc); }`. */
+static inline Zicl_RetCode Zicl_WrapError(Zicl_Interp *interp, Zicl_ErrDet *det, Zicl_RetCode rc) {
+    if (det != NULL && Zicl_IsSome(det->message)) {
+        assert(rc == ZICL_ERR);
+        Zicl_SetResultOwning(interp, Zicl_Unwrap(det->message));
+        det->message = ZICL_NONE;
+        det->index = ZICL_NO_INDEX;
+    }
+    return rc;
+}
+
+/* Store an owned value as the error message. `det` must not be NULL. */
+static inline void Zicl_ErrDetSetValue(Zicl_ErrDet *det, Zicl_Val val) {
+    assert(det != NULL);
+    assert(Zicl_IsNone(det->message));
+    det->message = Zicl_Wrap(val);
+}
+
+/* Set `det` to a static-lifetime string. `det` must not be NULL. */
+static inline void Zicl_ErrDetSetInterned(Zicl_ErrDet *det, const char *literal) {
+    Zicl_ErrDetSetValue(det, Zicl_InternStr(literal));
+}
+
+/* Set `det` to a copy of `str` (`len` bytes, or -1 for NUL-terminated).
+ * `det` must not be NULL. Returns ZICL_OK or ZICL_OOM. */
+static inline Zicl_RetCode Zicl_ErrDetSetString(Zicl_ErrDet *det, const char *str, int len) {
+    assert(det != NULL);
+    Zicl_Val val;
+    Zicl_RetCode rc = Zicl_NewString(&val, str, len);
+    if (rc != ZICL_OK) return rc;
+    Zicl_ErrDetSetValue(det, val);
+    return ZICL_OK;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+/* Format an error message into `det`. `det` must not be NULL.
+ * Returns ZICL_OK or ZICL_OOM. */
+static inline Zicl_RetCode Zicl_ErrDetSetFormatted(Zicl_ErrDet *det, const char *fmt, ...) {
+    assert(det != NULL);
+    va_list args;
+    va_start(args, fmt);
+    Zicl_Val val;
+    Zicl_RetCode rc = Zicl_NewStringVFormatted(&val, fmt, args);
+    va_end(args);
+    if (rc != ZICL_OK) return rc;
+    Zicl_ErrDetSetValue(det, val);
+    return ZICL_OK;
+}
+
+/* Set `det` (if non-NULL) to a static-lifetime string and return ZICL_ERR. */
+static inline Zicl_RetCode Zicl_FailInterned(Zicl_ErrDet *det, const char *literal) {
+    if (det != NULL) Zicl_ErrDetSetInterned(det, literal);
+    return ZICL_ERR;
+}
+
+/* Set `det` (if non-NULL) to a copy of `str` (`len` bytes, or -1 for
+ * NUL-terminated) and return ZICL_ERR (or ZICL_OOM if allocating failed). */
+static inline Zicl_RetCode Zicl_FailString(Zicl_ErrDet *det, const char *str, int len) {
+    if (det == NULL) return ZICL_ERR;
+    Zicl_RetCode rc = Zicl_ErrDetSetString(det, str, len);
+    return rc == ZICL_OK ? ZICL_ERR : rc;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+/* Format an error message into `det` (if non-NULL) and return ZICL_ERR (or ZICL_OOM). */
+static inline Zicl_RetCode Zicl_FailFormatted(Zicl_ErrDet *det, const char *fmt, ...) {
+    if (det == NULL) return ZICL_ERR;
+    va_list args;
+    va_start(args, fmt);
+    Zicl_Val val;
+    Zicl_RetCode rc = Zicl_NewStringVFormatted(&val, fmt, args);
+    va_end(args);
+    if (rc != ZICL_OK) return rc;
+    Zicl_ErrDetSetValue(det, val);
+    return ZICL_ERR;
 }
 
 /* Infallible, as this returns a primitive. */
@@ -466,10 +579,18 @@ static inline Zicl_Val Zicl_NewBool(bool value) {
         .value = value,
     } } };
 };
-Zicl_RetCode Zicl_GetInt(Zicl_Interp *interp, Zicl_Shim *shim, int *out);
-Zicl_RetCode Zicl_GetLong(Zicl_Interp *interp, Zicl_Shim *shim, long *out);
-Zicl_RetCode Zicl_GetDouble(Zicl_Interp *interp, Zicl_Shim *shim, double *out);
-Zicl_RetCode Zicl_GetBoolean(Zicl_Interp *interp, Zicl_Shim *shim, int *out);
+Zicl_RetCode Zicl_GetInt(Zicl_ErrDet *det, Zicl_Shim *shim, int *out);
+Zicl_RetCode Zicl_GetLong(Zicl_ErrDet *det, Zicl_Shim *shim, long *out);
+Zicl_RetCode Zicl_GetDouble(Zicl_ErrDet *det, Zicl_Shim *shim, double *out);
+Zicl_RetCode Zicl_GetBoolean(Zicl_ErrDet *det, Zicl_Shim *shim, int *out);
+
+/* Non-shimmering value parsers. Prefer the `Zicl_Get*` shimmerable variants
+ * whenever you have a `Zicl_Shim` or will reuse the value; these are for
+ * one-shot `Zicl_Val` reads (e.g. pulling a field out of a temporary dict). */
+Zicl_RetCode Zicl_GetIntNoShimmer(Zicl_ErrDet *det, Zicl_Val value, int *out);
+Zicl_RetCode Zicl_GetLongNoShimmer(Zicl_ErrDet *det, Zicl_Val value, long *out);
+Zicl_RetCode Zicl_GetDoubleNoShimmer(Zicl_ErrDet *det, Zicl_Val value, double *out);
+Zicl_RetCode Zicl_GetBooleanNoShimmer(Zicl_ErrDet *det, Zicl_Val value, int *out);
 
 /* Lists */
 typedef struct Zicl_List Zicl_List;
@@ -483,22 +604,20 @@ Zicl_List *Zicl_RefList(Zicl_List *list);
 void Zicl_DropRefList(Zicl_List *list);
 
 Zicl_List *Zicl_DupList(const Zicl_List *listPtr);
-Zicl_RetCode Zicl_ShimmerToList(Zicl_Interp *interp, Zicl_Shim *shim, const Zicl_List **out);
+Zicl_RetCode Zicl_ShimmerToList(Zicl_ErrDet *det, Zicl_Shim *shim, const Zicl_List **out);
 const Zicl_Val *Zicl_ListItems(const Zicl_List *listPtr);
 Zicl_Val *Zicl_ListItemsMut(Zicl_List *listPtr);
 int Zicl_ListLength(const Zicl_List *listPtr);
-/* ZICL_NONE if `index` is out of range. */
-Zicl_OptVal Zicl_ListGetItem(Zicl_Interp *interp, Zicl_Val *list, int index);
 /* Get an item from a list, handling all edge cases along the way. Sets `out` to
  * a value if `index` is in range, or ZICL_NONE if out of range. Returns
  * ZICL_ERR or ZICL_OOM if the shimmering failed. */
-Zicl_RetCode Zicl_ShimListItem(Zicl_Interp *interp, Zicl_Shim *shim, int index, Zicl_OptVal *out);
+Zicl_RetCode Zicl_ShimListItem(Zicl_ErrDet *det, Zicl_Shim *shim, int index, Zicl_OptVal *out);
 
 /* COW helpers. `Zicl_AsListMut` attempts to prepare `value` for in-place mutation,
  * setting `out` to the list pointer on success. If not successful, `Zicl_AsListMut`
- *sets `out` to NULL, at which point the caller should use `Zicl_DupAsList`. */
-Zicl_RetCode Zicl_AsListMut(Zicl_Interp *interp, Zicl_Val value, Zicl_List **out);
-Zicl_RetCode Zicl_DupAsList(Zicl_Interp *interp, Zicl_Val value, Zicl_List **out);
+ * sets `out` to NULL, at which point the caller should use `Zicl_DupAsList`. */
+Zicl_RetCode Zicl_AsListMut(Zicl_ErrDet *det, Zicl_Val value, Zicl_List **out);
+Zicl_RetCode Zicl_DupAsList(Zicl_ErrDet *det, Zicl_Val value, Zicl_List **out);
 /* `listPtr` must be mutable. Borrows `item` when setting. */
 Zicl_RetCode Zicl_ListAppend(Zicl_List *listPtr, Zicl_Val item);
 /* `listPtr` must be mutable. Borrows `item` when setting. */
@@ -518,29 +637,29 @@ Zicl_Val Zicl_BoxDict(Zicl_Dict *dict);
 Zicl_Dict *Zicl_RefDict(Zicl_Dict *dict);
 void Zicl_DropRefDict(Zicl_Dict *dict);
 
-Zicl_RetCode Zicl_ShimmerToDict(Zicl_Interp *interp, Zicl_Shim *shim, const Zicl_Dict **out);
+Zicl_RetCode Zicl_ShimmerToDict(Zicl_ErrDet *det, Zicl_Shim *shim, const Zicl_Dict **out);
 /* Number of keys + values, including duplicate entries. */
 int Zicl_DictLength(const Zicl_Dict *dictPtr);
 const Zicl_Val *Zicl_DictItems(const Zicl_Dict *dictPtr);
 Zicl_RetCode Zicl_DictGetNoFollow(const Zicl_Dict *dictPtr, Zicl_Val key, Zicl_OptVal *out);
 /* Look up `key` in `shim`, following parent references if needed. Sets `out`
  * to ZICL_NONE if not found. */
-Zicl_RetCode Zicl_ShimDictGet(Zicl_Interp *interp, Zicl_Shim *shim, Zicl_Val key, Zicl_OptVal *out);
+Zicl_RetCode Zicl_ShimDictGet(Zicl_ErrDet *det, Zicl_Shim *shim, Zicl_Val key, Zicl_OptVal *out);
 
 /* COW helpers. `Zicl_AsDictMut` attempts to prepare `value` for in-place mutation,
- * setting `out` to the list pointer on success. If not successful, `Zicl_AsDictMut`
- *sets `out` to NULL, at which point the caller should use `Zicl_DupAsDict`. */
-Zicl_RetCode Zicl_AsDictMut(Zicl_Interp *interp, Zicl_Val value, Zicl_Dict **out);
-Zicl_RetCode Zicl_DupAsDict(Zicl_Interp *interp, Zicl_Val value, Zicl_Dict **out);
+ * setting `out` to the dict pointer on success. If not successful, `Zicl_AsDictMut`
+ * sets `out` to NULL, at which point the caller should use `Zicl_DupAsDict`. */
+Zicl_RetCode Zicl_AsDictMut(Zicl_ErrDet *det, Zicl_Val value, Zicl_Dict **out);
+Zicl_RetCode Zicl_DupAsDict(Zicl_ErrDet *det, Zicl_Val value, Zicl_Dict **out);
 /* Shimmers `shim` to a dictionary and returns a new mutable dictionary with
  * all `~parent` links flattened and duplicate keys removed. */
-Zicl_RetCode Zicl_DupAsFlattenedDict(Zicl_Interp *interp, Zicl_Shim *shim, Zicl_Dict **out);
+Zicl_RetCode Zicl_DupAsFlattenedDict(Zicl_ErrDet *det, Zicl_Shim *shim, Zicl_Dict **out);
 /* Set `key` to `value`, borrowing `value` and potentially `key`. Asserts that
- *`dictPtr` can mutate. */
+ * `dictPtr` can mutate. */
 Zicl_RetCode Zicl_DictPut(Zicl_Dict *dictPtr, Zicl_Val key, Zicl_Val value);
 /* Removes all entries with key `key`. `removed` will be set to true if `key`
  * was removed, or false otherwise. */
-Zicl_RetCode Zicl_DictRemove(Zicl_Dict *dictPtr, Zicl_Val key, bool *removed);
+Zicl_RetCode Zicl_DictRemove(Zicl_ErrDet *det, Zicl_Dict *dictPtr, Zicl_Val key, bool *removed);
 /* Create a new dictionary based on `dict`, but linked to `parent`. Returns
  * NULL on OOM. */
 Zicl_Dict *Zicl_DictLink(const Zicl_Dict *dict, Zicl_Val parent);
@@ -567,22 +686,24 @@ void Zicl_DropRefSource(Zicl_Source *source);
 const char *Zicl_SourceGetFilename(Zicl_Val source);
 /* -1 if not a source. */
 int Zicl_SourceGetLine(Zicl_Val source);
-/* On success replace `value` with a new value, but with source info attached. */
-Zicl_RetCode Zicl_AttachSource(Zicl_Val *value, const char *filename, int line);
 
 /* COW helpers. `Zicl_AsSourceMut` attempts to prepare `value` for in-place mutation,
- * setting `out` to the list pointer on success. If not successful, `Zicl_AsSourceMut`
- *sets `out` to NULL, at which point the caller should use `Zicl_DupAsSource`. */
+ * returning NULL if `value` cannot mutate in place, at which point the caller
+ * should use `Zicl_DupAsSource`. */
 Zicl_Source *Zicl_AsSourceMut(Zicl_Val value);
 Zicl_Source *Zicl_DupAsSource(Zicl_Val value);
 
 /* Closures */
 typedef struct Zicl_Closure Zicl_Closure;
 
-/* Parse `closure_value` as a closure. */
-Zicl_RetCode Zicl_GetClosure(Zicl_Interp *interp, Zicl_Val closure_value, Zicl_Closure **out);
-void Zicl_DropClosure(Zicl_Closure *closure);
-Zicl_RetCode Zicl_CallClosure(Zicl_Interp *interp, Zicl_Closure *closure, int argc, Zicl_Shim *argv);
+/* Shimmer `shim` to a closure. `*out` is borrowed from `shim` (call
+ * `Zicl_RefClosure` to keep it past `shim`'s lifetime). Rejects `[method]`
+ * closures with ZICL_ERR. */
+Zicl_RetCode Zicl_ShimmerToClosure(Zicl_ErrDet *det, Zicl_Shim *shim, const Zicl_Closure **out);
+Zicl_Val Zicl_BoxClosure(Zicl_Closure *closure);
+Zicl_Closure *Zicl_RefClosure(const Zicl_Closure *closure);
+void Zicl_DropRefClosure(Zicl_Closure *closure);
+Zicl_RetCode Zicl_CallClosure(Zicl_Interp *interp, const Zicl_Closure *closure, int argc, Zicl_Shim *argv);
 /* Get the closure's body `Zicl_Val`. Useful to get source info and such. */
 Zicl_Val Zicl_ClosureGetBody(const Zicl_Closure *closure);
 /* Get the closure's scope, or NULL if it doesn't have any. */
@@ -700,13 +821,13 @@ Zicl_RetCode Zicl_CapHeadRegister(Zicl_CapHead *head);
  * or 3. it's been closed. On success, the capability's in_flight
  * counter goes up by one, so be sure to call `Zicl_CapDropInFlight`
  * when you're done with the capability operation. */
-Zicl_RetCode Zicl_ResolveCap(Zicl_Interp *interp, Zicl_Shim *shim, const Zicl_CapHeadVTable *expected, Zicl_CapHead **out);
+Zicl_RetCode Zicl_ResolveCap(Zicl_ErrDet *det, Zicl_Shim *shim, const Zicl_CapHeadVTable *expected, Zicl_CapHead **out);
 
 /* Head operations, mirroring Capability.Head. */
 Zicl_CapHead *Zicl_CapTakeRef(Zicl_CapHead *head);
 void Zicl_CapDropRef(Zicl_CapHead *head);
 void Zicl_CapClose(Zicl_CapHead *head);
-Zicl_RetCode Zicl_CapMarkInFlight(Zicl_Interp *interp, Zicl_CapHead *head);
+Zicl_RetCode Zicl_CapMarkInFlight(Zicl_ErrDet *det, Zicl_CapHead *head);
 void Zicl_CapDropInFlight(Zicl_CapHead *head);
 bool Zicl_CapIsClosed(Zicl_CapHead *head);
 
